@@ -1,4 +1,7 @@
 #include "game.h"
+#if defined(SH_3DS_GAME) && defined(SH_PLAYTEST)
+#include "game_profile.h"
+#endif
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
 #include "sh_log.h"
 #include <stdio.h>
@@ -894,7 +897,13 @@ void Game_NpcUpdate(void) // 0x80038354
             else
 #endif
             {
+#if defined(SH_3DS_GAME) && defined(SH_PLAYTEST)
+                uint64_t logicStart=game_prof_begin();
+#endif
                 g_MapOverlayHdr.charaUpdateFuncs[npc->model.charaId](npc, g_CharaModelAnimsData[animDataInfoIdx].activeAnmHdr, boneCoords);
+#if defined(SH_3DS_GAME) && defined(SH_PLAYTEST)
+                ab_add(AB_AI,logicStart);
+#endif
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
                 /* Randomizer enemy-HP scale: the AI update above sets an enemy's
                  * health on its first tick; latch + multiply once (no-op off). */

@@ -1,7 +1,12 @@
+#include "game_disc_path.h"
 /* Raw-disc transport around the existing PC decoder and PsyCross resampler.
  * One worker owns FILE/ADPCM/resampler. Commands and PCM share a short lock;
  * no disk access, decoding or allocation occurs while that lock is held. */
 #include "game_xa.h"
+#include "old_xa.h"
+#if defined(SH_PLAYTEST) && defined(__arm__)
+extern "C" int game3ds_lite_xa(void);
+#endif
 #include "PsyX_XAStream.h"
 #if defined(SH_STAGE11A_LIFETIME)
 #include "stage11a_lifetime.h"
@@ -46,20 +51,23 @@ PsyX_XAStream *resampler;
 #if defined(SH_STAGE11A_LIFETIME)
 uint32_t lt_resampler_present;
 #endif
-uint8_t raw[2352];
+// Single producer. Keep the FIR tail across sectors of this stream only.
+OldXaBlock old_xa;
+bool short_fir;
+uint32_t xa_form;
 /* Keep physical reads sector-aligned and amortize SD/FS transaction latency.
  * A FILE buffer of the same size is also essential on newlib: a large fread
  * alone can otherwise be fulfilled by many small __srefill reads. The two
  * fixed buffers duplicate one batch, never preload a whole XA file/line. */
 uint8_t raw_batch[RawBatchBytes],disc_stdio[RawBatchBytes];
 uint32_t batch_read,batch_count;
-int16_t decoded[4032],converted[MaxSectorOutput*2];
+int16_t converted[MaxSectorOutput*2];
 bool open_disc()
 {
     if(disc)return true;
     { Guard g;++d.open_attempts; }
     errno=0;
-    disc=fopen("sdmc:/3ds/silenthill/sh1.bin","rb");
+    disc=fopen(game_disc_bin(),"rb");
     if(!disc){io_result(1,0,-1);return false;}
     if(setvbuf(disc,reinterpret_cast<char *>(disc_stdio),_IOFBF,sizeof(disc_stdio))) {
         io_result(1,0,-1);fclose(disc);disc=nullptr;return false;
@@ -146,6 +154,15 @@ uint32_t game_xa_step(void)
         worker_epoch=epoch;next_lba=lba;produced=scan_without_match=0;
         batch_read=batch_count=0;
         memset(history,0,sizeof(history));
+        old_xa.reset();
+        xa_form=0;
+#if defined(OLD_XA_TEST)
+        short_fir=true;
+#elif defined(SH_PLAYTEST) && defined(__arm__)
+        short_fir=game3ds_lite_xa();
+#else
+        short_fir=false;
+#endif
         if(!resampler)resampler=PsyX_XAStream_Create();
 #if defined(SH_STAGE11A_LIFETIME)
         __atomic_store_n(&lt_resampler_present,resampler!=nullptr,__ATOMIC_RELEASE);
@@ -174,7 +191,8 @@ uint32_t game_xa_step(void)
             if(bytes!=wanted){io_result(5,next_lba,bytes);failed(epoch,3);return 0;}
             batch_read=0;batch_count=sectors;
         }
-        memcpy(raw,raw_batch+(batch_read++)*2352,sizeof(raw));
+        // The worker is the sole owner until the next iteration.
+        const uint8_t *raw=raw_batch+(batch_read++)*2352;
         ++next_lba;
         { Guard g;if(s.epoch!=epoch)return 0;++s.raw; }
         static const uint8_t sync[12]={0,255,255,255,255,255,255,255,255,255,255,0};
@@ -191,9 +209,20 @@ uint32_t game_xa_step(void)
          * explicitly rather than feeding them to the 4-bit decoder. */
         if(coding&0xba){failed(epoch,6);return 0;}
         uint32_t channels=(coding&1)?2:1,rate=(coding&4)?18900:37800;
+        // Preserve the full resampler's rejection of mid-stream format changes.
+        const uint32_t form=rate*4+channels;
+        if(xa_form && xa_form!=form){failed(epoch,7);return 0;}
+        xa_form=form;
+        int16_t *decoded=old_xa.input();
         int samples=game_xa_decode(raw+16,decoded,history);
-        if(samples<=0 || !PsyX_XAStream_Push(resampler,decoded,samples/channels,rate,channels)) {failed(epoch,7);return 0;}
-        uint32_t frames=PsyX_XAStream_Pop44100Stereo(resampler,converted,MaxSectorOutput);
+        uint32_t frames;
+        if(short_fir && channels==2 && rate==37800) {
+            if(samples!=4032){failed(epoch,7);return 0;}
+            frames=old_xa.convert(converted);
+        } else {
+            if(samples<=0 || !PsyX_XAStream_Push(resampler,decoded,samples/channels,rate,channels)) {failed(epoch,7);return 0;}
+            frames=PsyX_XAStream_Pop44100Stereo(resampler,converted,MaxSectorOutput);
+        }
         uint32_t generated=frames;
         uint32_t dnz=0,rnz=0,peak=0;
         for(int i=0;i<samples;i++)dnz+=decoded[i]!=0;
@@ -205,10 +234,10 @@ uint32_t game_xa_step(void)
             ++d.decoded_sectors;d.decoded_frames+=samples/channels;d.decoded_nonzero+=dnz;
             d.resampled_frames+=generated;
             d.resampled_nonzero+=rnz;if(peak>d.resampled_peak)d.resampled_peak=peak;
-            for(uint32_t i=0;i<frames;i++) {
-                s.pcm[s.write*2]=converted[i*2];s.pcm[s.write*2+1]=converted[i*2+1];
-                s.write=(s.write+1)%Capacity;
-            }
+            const uint32_t first=frames<Capacity-s.write?frames:Capacity-s.write;
+            memcpy(s.pcm+2*s.write,converted,first*2*sizeof(*converted));
+            if(first<frames)memcpy(s.pcm,converted+2*first,(frames-first)*2*sizeof(*converted));
+            s.write=(s.write+frames)%Capacity;
             s.count+=frames;produced+=frames;d.ring_in+=frames;++s.matched;s.rate=rate;s.channels=channels;
             if(s.count>s.peak_queue)s.peak_queue=s.count;
             if(produced>=target){++d.limit_count;s.done=1;event(11,1,produced,s.played);}

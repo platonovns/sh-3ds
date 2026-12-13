@@ -115,7 +115,7 @@ AccessControlInfo:
    - gsp::Lcd
    - hid:USER
    - ptm:sysm
-   - soc:U
+   - ir:rst
 
 SystemControlInfo:
   SaveDataSize: 0KB
@@ -132,5 +132,3 @@ SystemControlInfo:
     pdn: 0x0004013000002102
     ptm: 0x0004013000002202
     spi: 0x0004013000002302
-    socket: 0x0004013000002e02
-    nwm: 0x0004013000002d02

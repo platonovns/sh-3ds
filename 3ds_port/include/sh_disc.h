@@ -8,7 +8,11 @@ typedef struct ShDisc {
     uint32_t failed_identity, expected, actual;
     char detected[40];
     uint32_t identity_count, identity_actual[5];
+    uint32_t overlay_link_base;
+    unsigned region, revision, language;
+    uint32_t anim_blend, keyframe_offset, table_offset;
 } ShDisc;
+int ShDisc_BindMap(const ShDisc *sh,unsigned map,uint8_t *data,uint32_t bytes,uint32_t capacity);
 /* Read-only lower FS gate. No FS queue/post-load/relocation is executed. */
 int ShDisc_Init(ShDisc *sh, PsxDisc *disc);
 int ShDisc_FindIso(PsxDisc *disc, const char *path, ShDiscFile *out);

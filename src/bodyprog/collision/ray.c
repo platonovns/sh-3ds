@@ -1,5 +1,5 @@
 #include "game.h"
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) || defined(SH_3DS_GAME)
 #include "pc_pick.h"
 #endif
 #include "inline_no_dmpsx.h"
@@ -30,10 +30,13 @@ bool Ray_TraceQuery(s_RayTrace* trace, const VECTOR3* from, const VECTOR3* to) /
 
     trace->hasHit = false;
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) || defined(SH_3DS_GAME)
     /* Miss path below reads state->rayDistance even when TraceSetup
      * rejects the ray; on PC `state` was an uninitialized stack ptr. */
     state = (s_RayState*)PSX_SCRATCH;
+#ifdef SH_3DS_GAME
+    state->rayDistance = 0;
+#endif
 #endif
     if (Ray_TraceSetup((s_RayState*)PSX_SCRATCH, false, Q8(0.0f), from, &offset, Q12(0.0f), Q12(0.0f), NULL, 0))
     {
@@ -67,8 +70,11 @@ bool Ray_CharaTraceQuery(s_RayTrace* trace, const VECTOR3* from, VECTOR3* offset
     collCharas = Collision_CollidableCharasGet(&collCharaCount, excludedChara, false);
 
     trace->hasHit = false;
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) || defined(SH_3DS_GAME)
     state = (s_RayState*)PSX_SCRATCH; /* see Ray_TraceQuery miss-path note */
+#ifdef SH_3DS_GAME
+    state->rayDistance = 0;
+#endif
 #endif
     if (Ray_TraceSetup((s_RayState*)PSX_SCRATCH, false, Q8(0.0f), from, offset, Q12(0.0f), Q12(0.0f), collCharas, collCharaCount))
     {

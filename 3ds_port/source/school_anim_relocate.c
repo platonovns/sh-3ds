@@ -4,6 +4,8 @@
 #include "main/fsqueue.h"
 #include "game3ds.h"
 #include <stdint.h>
+#include "sh_disc.h"
+extern const ShDisc *stage4_fs_disc(void);
 #include <string.h>
 
 bool __real_Fs_QueueUpdateRead(s_FsQueueEntry *entry);
@@ -12,6 +14,17 @@ bool __wrap_Fs_QueueUpdateRead(s_FsQueueEntry *entry)
     bool done = __real_Fs_QueueUpdateRead(entry);
     unsigned offsets[10], counts[10], tables = 0;
     if (!done || entry->data != (u8 *)g_OvlDynamic) return done;
+    unsigned id=(unsigned)(entry->info-g_FileTable);
+    if (id<FILE_VIN_MAP0_S00_BIN || id>FILE_VIN_MAP7_S03_BIN) return done;
+    const ShDisc *disc=stage4_fs_disc();
+    unsigned idx=id-FILE_VIN_MAP0_S00_BIN;
+    extern void Game3ds_MapMessages(const ShDisc *,unsigned,const unsigned char *,unsigned);
+    Game3ds_MapMessages(disc,idx,entry->data,entry->info->blockCount*FS_BLOCK_SIZE);
+    if (ShDisc_BindMap(disc,idx,entry->data,entry->info->blockCount*FS_BLOCK_SIZE,
+                       (uintptr_t)FS_BUFFER_14-(uintptr_t)entry->data))
+        game3ds_halt(456,"Invalid regional map overlay",idx);
+    /* All six retail layouts have the same verified callback spacings. */
+    uint32_t blend=disc->anim_blend,once=blend-0x2b4,loop=blend-0x16c;
     if (entry->info == &g_FileTable[FILE_VIN_MAP1_S00_BIN]) {
         offsets[0]=0xda6c8-0xc9578; counts[0]=38; offsets[1]=0xdb048-0xc9578; counts[1]=96; tables=2;
     } else if (entry->info == &g_FileTable[FILE_VIN_MAP1_S01_BIN]) {
@@ -22,7 +35,8 @@ bool __wrap_Fs_QueueUpdateRead(s_FsQueueEntry *entry)
         offsets[0]=0xdf3ac-0xc9578; counts[0]=96; tables=1;
     } else if (entry->info == &g_FileTable[FILE_VIN_MAP6_S04_BIN]) {
         offsets[0]=0xe8b4c-0xc9578; counts[0]=96;
-        offsets[1]=0xeab38-0xc9578; counts[1]=52; tables=2;
+        offsets[1]=0xeab38-0xc9578; counts[1]=52;
+        offsets[2]=0x2eac; counts[2]=8; tables=3;
     } else if (entry->info == &g_FileTable[FILE_VIN_MAP7_S00_BIN]) {
         offsets[0]=0xd2ca8-0xc9578; counts[0]=36; tables=1;
     } else if (entry->info == &g_FileTable[FILE_VIN_MAP7_S01_BIN]) {
@@ -50,20 +64,20 @@ bool __wrap_Fs_QueueUpdateRead(s_FsQueueEntry *entry)
         offsets[8]=0xec808-0xc9578; counts[8]=12;
         offsets[9]=0xece50-0xc9578; counts[9]=12; tables=10;
     }
-    size_t bytes=(size_t)entry->info->blockCount*FS_BLOCK_SIZE;
+    size_t bytes=(uintptr_t)FS_BUFFER_14-(uintptr_t)entry->data;
     for (unsigned t=0; t<tables; ++t) {
         if (offsets[t]+counts[t]*16u > bytes) game3ds_halt(452,"school animation size",(uint32_t)bytes);
         for (unsigned i=0; i<counts[t]; ++i) {
             uint32_t v; memcpy(&v,entry->data+offsets[t]+i*16u,4);
-            if (v && v!=0x80044ca4u && v!=0x800449f0u && v!=0x80044b38u)
+            if (v && v!=blend && v!=once && v!=loop)
                 game3ds_halt(452,"school animation callback",v);
         }
     }
     for (unsigned t=0; t<tables; ++t) for (unsigned i=0; i<counts[t]; ++i) {
         u8 *p=entry->data+offsets[t]+i*16u; uint32_t v; memcpy(&v,p,4);
-        if (v==0x80044ca4u) v=(uint32_t)(uintptr_t)Anim_BlendLinear;
-        else if (v==0x800449f0u) v=(uint32_t)(uintptr_t)Anim_PlaybackOnce;
-        else if (v==0x80044b38u) v=(uint32_t)(uintptr_t)Anim_PlaybackLoop;
+        if (v==blend) v=(uint32_t)(uintptr_t)Anim_BlendLinear;
+        else if (v==once) v=(uint32_t)(uintptr_t)Anim_PlaybackOnce;
+        else if (v==loop) v=(uint32_t)(uintptr_t)Anim_PlaybackLoop;
         memcpy(p,&v,4);
     }
     if (entry->info == &g_FileTable[FILE_VIN_MAP7_S03_BIN]) {

@@ -1,4 +1,14 @@
 #include "game.h"
+#ifdef SH_3DS_GAME
+#include "stereo_depth.h"
+#include "text_options.h"
+extern void game_text_mark_mono(const void *packet);
+#define MARK_GLYPH(p) do { if(stereo_strength) stereo_sprite(p,STEREO_TEXT_PLANE); \
+    else if(game_text[0].outline || game_text[0].frame || game_text[1].outline || game_text[1].frame) \
+        game_text_mark_mono(p); } while(0)
+#else
+#define MARK_GLYPH(p) ((void)0)
+#endif
 
 #include "bodyprog/bodyprog.h"
 #include "bodyprog/screen/screen_data.h"
@@ -8,7 +18,7 @@
 
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
 #include "font_region.h"   /* Region font layout: US strip vs PAL 21x6 grid. */
-#include "lang_text.h"     /* Pc_LangMenuText — port-written menu translations. */
+#include "lang_text.h"     /* Pc_LangMenuText вЂ” port-written menu translations. */
 #include "pc_kanji.h"      /* NTSC-J SJIS glyph atlas. */
 #include "main/fileinfo.h" /* g_GameRegion */
 #include "pc_config.h"     /* g_PcConfig.textSize */
@@ -17,16 +27,23 @@
 
 /* Retail PAL renders TEN map-message lines where NTSC-U/J render nine
  * (g_PcMapMsgLineMax, font_region.h); identical to FONT_12X16_LINE_COUNT_MAX on
- * USA and NTSC-J. Parsing sites only — the positionIdx-4 box anchor keeps the
+ * USA and NTSC-J. Parsing sites only вЂ” the positionIdx-4 box anchor keeps the
  * literal, see the note in font_region.h. */
 #define MAP_MSG_LINE_MAX g_PcMapMsgLineMax
+#elif defined(SH_3DS_GAME)
+#include "font_region.h"
+#include "pc_kanji.h"
+#include "main/fileinfo.h"
+#include <string.h>
+#define MAP_MSG_LINE_MAX g_PcMapMsgLineMax
+#define Pc_LangSjisActive() (g_GameRegion == Region_JPN)
 #else
 #define MAP_MSG_LINE_MAX FONT_12X16_LINE_COUNT_MAX
 #endif
 
 static s32 g_Strings2dLayerIdx = 6;
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
 /* Page continuation state (see text_draw.h). Offsets are into `s_PageMsg`, so a
  * message re-examined later starts from the top: the pointer is re-latched below
  * whenever a different message is drawn, and Gfx_MapMsg_Draw resets on setup. */
@@ -73,6 +90,7 @@ static void Pc_MsgGlyphQuad(GsOT* ot, PACKET** lowResPacket, s32 x, s32 y,
     *((u16*)&poly->u2) = (u16)(u + FONT_12X16_GLYPH_SIZE_X + (v << 8));
     *((u16*)&poly->u3) = (u16)(u + FONT_12X16_GLYPH_SIZE_X + ((v + 15) << 8));
 
+    MARK_GLYPH(poly);
     addPrim(ot, poly);
     if (hiRes)
         GsOUT_PACKET_P = (PACKET*)poly + sizeof(POLY_FT4);
@@ -92,9 +110,11 @@ static void Pc_MsgGlyphQuad(GsOT* ot, PACKET** lowResPacket, s32 x, s32 y,
  * later frame. Blurry large text is the lesser fault by far. */
 static void Pc_MsgMarkUiBucket(void)
 {
+#ifndef SH_3DS_GAME
     extern int g_PsxUi2dBucket;
 
     g_PsxUi2dBucket = -1;
+#endif
 }
 
 /* Pick the scale for a message block and where it grows from: boxes at the
@@ -104,7 +124,11 @@ static void Pc_MsgMarkUiBucket(void)
  * at -120, which is the extent that has to fit then. */
 static void Pc_MsgScaleSetup(s32 blockTop, s32 lineCount, s32 longestLineWidth, u8 positionIdx, bool inset)
 {
+#ifdef SH_3DS_GAME
+    s32 scale = Q12(1.0f);
+#else
     s32 scale   = (s32)((g_PcConfig.textSize * 4096.0f) / 100.0f);
+#endif
     s32 height  = lineCount * FONT_12X16_GLYPH_SIZE_Y;
     int fromBot = (positionIdx == 1 || positionIdx == 3 || positionIdx == 4);
     s32 halfW   = longestLineWidth >> 1;
@@ -190,8 +214,8 @@ static const u8 FONT_12X16_GLYPH_WIDTHS[FONT_12X16_GLYPH_COUNT] = {
     7,  11, 11, 6,  6,  10, 6,  13, 11, 10, 11, 10, 8,  8,  7,  10, 10, 12, 10, 10, 9
 };
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
-    /* Mutable on PC: retail EUR dims LightGrey — patched at region init. */
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
+    /* Mutable on PC: retail EUR dims LightGrey вЂ” patched at region init. */
     #define STRING_COLORS_CONST
 #else
     #define STRING_COLORS_CONST const
@@ -229,7 +253,7 @@ GsSPRITE   g_MapMsg_GlyphSprite;
 s16        D_800C391C;
 s32        D_800C3920;
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
 /* Region hook (font_region.c): retail EUR ships STRING_COLORS[LightGrey] as
  * (64,64,64) instead of the US (100,100,100). */
 void Gfx_StringLightGreyColorPatch(unsigned char r, unsigned char g, unsigned char b)
@@ -260,7 +284,7 @@ void Gfx_StringSetPosition(s32 x, s32 y) // 0x8004A87C
     #undef OFFSET_Y
 }
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
 /* String space, as g_StringPosition; empty when x1 <= x0. */
 static s32 s_PcClipX0;
 static s32 s_PcClipX1;
@@ -371,7 +395,7 @@ bool Gfx_StringDraw(char* str, s32 strLength) // 0x8004A8E8
         glyphQuads = true;
     }
 #endif
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
     s32       cutL;
     s32       cutR;
 #endif
@@ -379,8 +403,8 @@ bool Gfx_StringDraw(char* str, s32 strLength) // 0x8004A8E8
     // Create local argument copies.
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     /* Menu-translation chokepoint: every menu/UI string funnels through this
-     * function, so a single exact-match lookup localizes them all (misses —
-     * item text, digits, US discs — return the input untouched). */
+     * function, so a single exact-match lookup localizes them all (misses вЂ”
+     * item text, digits, US discs вЂ” return the input untouched). */
     strCpy  = g_PcLangMenuVerbatim ? (u8*)str : (u8*)Pc_LangMenuText(str);
 #else
     strCpy  = str;
@@ -435,9 +459,9 @@ bool Gfx_StringDraw(char* str, s32 strLength) // 0x8004A8E8
             posX--;
         }
         // Regular character.
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
         /* NTSC-J: SJIS pairs (the select-prompt options like Yes/No route the
-         * JP map messages through this drawer) — one 12x16 kanji atlas cell. */
+         * JP map messages through this drawer) вЂ” one 12x16 kanji atlas cell. */
         else if (Pc_LangSjisActive() && Pc_KanjiIsLead(charCode) && strCpy[1] != '\0')
         {
             unsigned int   kPage;
@@ -449,17 +473,17 @@ bool Gfx_StringDraw(char* str, s32 strLength) // 0x8004A8E8
             if (Pc_GlyphClip(posX, &cutL, &cutR) &&
                 Pc_KanjiCell((u16)(((u32)charCode << 8) | strCpy[1]), &kPage, &kU, &kV, &kClut))
             {
-                if (g_SysWork.enableHighResGlyphs)
+                if (glyphQuads)
                 {
                     glyphPoly = (POLY_FT4*)GsOUT_PACKET_P;
 
                     setPolyFT4(glyphPoly);
                     setRGB0(glyphPoly, glyphColor, glyphColor >> 8, glyphColor >> 16);
                     setXY4(glyphPoly,
-                           posX,                           posY * 2,
-                           posX,                           (posY * 2) + g_FontLayout->hiResGlyphBottom,
-                           posX + FONT_12X16_GLYPH_SIZE_X, posY * 2,
-                           posX + FONT_12X16_GLYPH_SIZE_X, (posY * 2) + g_FontLayout->hiResGlyphBottom);
+                           posX,                           posY * (statusGlyphs ? 1 : 2),
+                           posX,                           (posY * (statusGlyphs ? 1 : 2)) + (statusGlyphs ? 24 : g_FontLayout->hiResGlyphBottom),
+                           posX + FONT_12X16_GLYPH_SIZE_X, posY * (statusGlyphs ? 1 : 2),
+                           posX + FONT_12X16_GLYPH_SIZE_X, (posY * (statusGlyphs ? 1 : 2)) + (statusGlyphs ? 24 : g_FontLayout->hiResGlyphBottom));
 
                     *((u32*)&glyphPoly->u0) = (u32)kU + ((u32)kV << 8) + ((u32)kClut << 16);
                     *((u32*)&glyphPoly->u1) = (u32)kU + (kPage << 16) + (((u32)kV + 15) << 8);
@@ -467,6 +491,7 @@ bool Gfx_StringDraw(char* str, s32 strLength) // 0x8004A8E8
                     *((u16*)&glyphPoly->u3) = (u16)(kU + FONT_12X16_GLYPH_SIZE_X + ((kV + 15) << 8));
                     Pc_GlyphClipPoly(glyphPoly, cutL, cutR);
 
+                    MARK_GLYPH(glyphPoly);
                     addPrim(ot, glyphPoly);
                     GsOUT_PACKET_P = (u8*)glyphPoly + sizeof(POLY_FT4);
                 }
@@ -477,6 +502,7 @@ bool Gfx_StringDraw(char* str, s32 strLength) // 0x8004A8E8
                     glyphSprt              = (SPRT*)packet;
                     *((u32*)&glyphSprt->w) = 0x10000C;
 
+                    MARK_GLYPH(glyphSprt);
                     addPrimFast(ot, glyphSprt, 4);
                     *((u32*)&glyphSprt->r0)   = glyphColor;
                     *((u32*)(&glyphSprt->x0)) = posXCpy + (posY << 16);
@@ -502,8 +528,8 @@ bool Gfx_StringDraw(char* str, s32 strLength) // 0x8004A8E8
          * hardcoded originals kept in the #else. Bytes >= 0x80 are the PAL
          * accents (up to 2 emissions: combining mark + base letter). */
         /* No 'z' upper bound: 'z' is the last cell of the 84-glyph US strip, but
-         * the 126-cell EUR atlas keeps going — bytes 0x7B-0x7F are its cells
-         * 84-88, which a Cyrillic PAL repaint uses for Ъ Ы Ь Э Ю. Font_MapChar
+         * the 126-cell EUR atlas keeps going вЂ” bytes 0x7B-0x7F are its cells
+         * 84-88, which a Cyrillic PAL repaint uses for РЄ Р« Р¬ Р­ Р®. Font_MapChar
          * range-checks against the active layout's glyphCount, so on the US
          * atlas those bytes still emit nothing and US/NTSC-J rendering is
          * unchanged; no retail or port string contains 0x7B-0x7F either way. */
@@ -538,17 +564,21 @@ bool Gfx_StringDraw(char* str, s32 strLength) // 0x8004A8E8
                 }
 
                 // Draw glyph sprite.
-                if (g_SysWork.enableHighResGlyphs)
+                if (glyphQuads)
                 {
+                    /* The lower status canvas uses quads even with the low-res
+                     * font. Only the sprite path owns a local packet cursor. */
+                    s32 top = drawY * (statusGlyphs ? 1 : 2);
+                    s32 bottom = top + (statusGlyphs ? 24 : g_FontLayout->hiResGlyphBottom);
                     glyphPoly = (POLY_FT4*)GsOUT_PACKET_P;
 
                     setPolyFT4(glyphPoly);
                     setRGB0(glyphPoly, glyphColor, glyphColor >> 8, glyphColor >> 16);
                     setXY4(glyphPoly,
-                           posX,                           drawY * 2,
-                           posX,                           (drawY * 2) + g_FontLayout->hiResGlyphBottom,
-                           posX + FONT_12X16_GLYPH_SIZE_X, drawY * 2,
-                           posX + FONT_12X16_GLYPH_SIZE_X, (drawY * 2) + g_FontLayout->hiResGlyphBottom);
+                           posX,                           top,
+                           posX,                           bottom,
+                           posX + FONT_12X16_GLYPH_SIZE_X, top,
+                           posX + FONT_12X16_GLYPH_SIZE_X, bottom);
 
                     *((u32*)&glyphPoly->u0) = u0 + (vTop << 8) + (g_FontLayout->packedClut << 16); // `u0`, `v0`, `clut`.
                     *((u32*)&glyphPoly->u1) = u0 + (page << 16) + ((vTop + 15) << 8);              // `u1`, `v1`, `page`.
@@ -556,6 +586,7 @@ bool Gfx_StringDraw(char* str, s32 strLength) // 0x8004A8E8
                     *((u16*)&glyphPoly->u3) = (u16)(u0 + FONT_12X16_GLYPH_SIZE_X + ((vTop + 15) << 8)); // `u3`, `v3`.
                     Pc_GlyphClipPoly(glyphPoly, cutL, cutR);
 
+                    MARK_GLYPH(glyphPoly);
                     addPrim(ot, glyphPoly);
                     GsOUT_PACKET_P = (u8*)glyphPoly + sizeof(POLY_FT4);
                 }
@@ -566,6 +597,7 @@ bool Gfx_StringDraw(char* str, s32 strLength) // 0x8004A8E8
                     glyphSprt              = (SPRT*)packet;
                     *((u32*)&glyphSprt->w) = 0x10000C;
 
+                    MARK_GLYPH(glyphSprt);
                     addPrimFast(ot, glyphSprt, 4);
                     *((u32*)&glyphSprt->r0)   = glyphColor;
                     *((u32*)(&glyphSprt->x0)) = posXCpy + (drawY << 16);
@@ -616,6 +648,7 @@ bool Gfx_StringDraw(char* str, s32 strLength) // 0x8004A8E8
                 *((u16*)&glyphPoly->u2) = u0 - 0xFF4;                                                                        // `u2`, `v2`.
                 *((u16*)&glyphPoly->u3) = u0 - 0xF4;                                                                         // `u3`, `v3`.
 
+                MARK_GLYPH(glyphPoly);
                 addPrim(ot, glyphPoly);
                 GsOUT_PACKET_P = (u8*)glyphPoly + sizeof(POLY_FT4);
             }
@@ -629,6 +662,7 @@ bool Gfx_StringDraw(char* str, s32 strLength) // 0x8004A8E8
                 glyphIdx = charCode - GLYPH_TABLE_ASCII_OFFSET;
                 posX    += FONT_12X16_GLYPH_WIDTHS[glyphIdx];
 
+                MARK_GLYPH(glyphSprt);
                 addPrimFast(ot, glyphSprt, 4);
                 *((u32*)&glyphSprt->r0)   = glyphColor;
                 *((u32*)(&glyphSprt->x0)) = posXCpy + (posY << 16);
@@ -701,7 +735,7 @@ s32 Gfx_MapMsg_CalculateWidths(s32 mapMsgIdx) // 0x8004ACF4
 
     mapMsg = g_MapOverlayHdr.mapMessages[mapMsgIdx];
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
     /* Measure the page actually on screen, not the whole message. */
     mapMsg += Pc_MapMsgPageStart((const char*)mapMsg);
 #endif
@@ -743,7 +777,7 @@ s32 Gfx_MapMsg_CalculateWidths(s32 mapMsgIdx) // 0x8004ACF4
                         j = MAP_MSG_LINE_MAX;
                         break;
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
                     case MAP_MSG_CODE_PAGE:
                         j = MAP_MSG_LINE_MAX;
                         break;
@@ -789,7 +823,7 @@ s32 Gfx_MapMsg_CalculateWidths(s32 mapMsgIdx) // 0x8004ACF4
                     charCode = '^';
                 }
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
                 /* NTSC-J: an SJIS pair is one fixed-width kanji cell. */
                 if (Pc_LangSjisActive() && Pc_KanjiIsLead((u8)charCode) && mapMsg[1] != '\0')
                 {
@@ -821,7 +855,7 @@ s32 Gfx_MapMsg_CalculateWidths(s32 mapMsgIdx) // 0x8004ACF4
     }
 
     // TODO: JAP0 includes extra code and returns a value here.
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
     /* A page that ended on the line bound counted the ~N that opens the line it
      * never drew, leaving one line more than Gfx_MapMsg_StringDraw renders. That
      * would push the bottom-anchored boxes up by a line and let the longest-line
@@ -836,7 +870,7 @@ s32 Gfx_MapMsg_CalculateWidths(s32 mapMsgIdx) // 0x8004ACF4
     /* NTSC-J returns a select code here; the NTSC callers store it and read it
      * only inside `#if VERSION_REGION_IS(NTSCJ)`. Return a defined value rather
      * than falling off the end of a non-void function, which -O2 may miscompile.
-     * PC build only — the PSX build keeps the matching decompile's codegen. */
+     * PC build only вЂ” the PSX build keeps the matching decompile's codegen. */
     return 0;
 #endif
 }
@@ -868,16 +902,29 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
     DR_TPAGE* tPage;
     POLY_FT4* glyphPoly;
     SPRT*     glyphSprt;
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
     char*     pcPageBase;
     bool      pcTerminated;
     bool      pcBudgetMax;
 #endif
 
+#ifdef SH_3DS_GAME
+    /* Timed ~J lines include scripted walks without a cinematic border.
+     * Always keep interactive choices and ordinary inspection messages. */
+    bool caption = g_GameWork.gameState == GameState_InGame &&
+        (g_SysWork.sysFlags & SysFlag_CutsceneActive ||
+         g_SysWork.bgmStatusFlags & BgmStatusFlag_VoiceDialog || !strncmp(mapMsg, "~J", 2)) &&
+        !strstr(mapMsg, "~S");
+    game_text_context = caption ? 1 : 0;
+    bool hideCaption = !game_subtitles && caption;
+#else
+    const bool hideCaption = false;
+#endif
+
     packet = NULL;
     result = 0;
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
     /* Page continuation (see text_draw.h). A different message means a fresh
      * document, so drop whatever the previous one had pending. */
     if (mapMsg != s_PageMsg)
@@ -899,7 +946,7 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
     pcTerminated = false;
     /* msgDisplayLength is clamped to MAP_MESSAGE_DISPLAY_ALL_LENGTH by the
      * caller, so once the budget IS that clamp the rollout can never reach any
-     * further than it does on this frame — a page that still has text left at
+     * further than it does on this frame вЂ” a page that still has text left at
      * that point has to break here or it never ends. */
     pcBudgetMax = (strLength >= MAP_MESSAGE_DISPLAY_ALL_LENGTH);
 #endif
@@ -938,13 +985,13 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
 
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     /* The 3D-world vertical-FOV crop (g_PsxWorldVScale, top-anchored) clips the bottom of
-     * the frame, where the bottom-anchored message boxes (positionIdx 1/3/4) sit — cutting
+     * the frame, where the bottom-anchored message boxes (positionIdx 1/3/4) sit вЂ” cutting
      * the lower lines off-screen on multi-line messages. Lift those boxes up by
      * g_PsxMsgVShift (console MSGSHIFT) to compensate. Top boxes (0/2) are above the clip. */
     {
         u8 pidx = (u8)D_800C38B0.positionIdx;
         extern int g_PsxCutsceneActive;
-        /* Only during gameplay — cutscenes skip the crop (g_PsxCutsceneActive), so their
+        /* Only during gameplay вЂ” cutscenes skip the crop (g_PsxCutsceneActive), so their
          * message boxes are already at their true positions and must NOT be shifted. */
         if ((pidx == 1 || pidx == 3 || pidx == 4) && !g_PsxCutsceneActive) {
             extern int g_PsxMsgVShift;
@@ -967,7 +1014,7 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
     glyphPosX           = g_StringPositionX1;
     glyphPosY           = g_StringPosition.vy;
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
     /* The restored alignment mode also needs its origin: line 0 of a
      * continuation page starts after the ~M/~T that would have set it, so apply
      * what those handlers apply. */
@@ -996,7 +1043,7 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
     for (lineIdx = 0; lineIdx < MAP_MSG_LINE_MAX;)
     {
         // Convert literal `!` and `&` into `char`s mappable to representative atlas glyphs.
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
         /* Read unsigned: PAL accent bytes (0x80+) must not sign-extend into
          * negative glyph indices (mapMsg is char*, signed on this target). */
         charCode = *(u8*)mapMsg;
@@ -1128,7 +1175,7 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
 
                     case MAP_MSG_CODE_DISPLAY_ALL:
                         strLength = MAP_MESSAGE_DISPLAY_ALL_LENGTH;
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
                         /* Re-armed here, so the rollout is at its ceiling
                          * whatever it was on entry. */
                         pcBudgetMax = true;
@@ -1138,7 +1185,7 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
                     case MAP_MSG_CODE_END:
                         result  = NO_VALUE;
                         lineIdx = MAP_MSG_LINE_MAX;
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
                         pcTerminated = true;
 #endif
                         break;
@@ -1146,12 +1193,12 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
                     case MAP_MSG_CODE_SELECT:
                         result  = codeArg;
                         lineIdx = MAP_MSG_LINE_MAX;
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
                         pcTerminated = true;
 #endif
                         break;
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
                     /* Explicit page break: the localizer joined retail pages
                      * that do not fit one page, so they keep their own
                      * boundaries (Pc_LangPatchMapMessages). */
@@ -1172,7 +1219,7 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
         case '\0':
             result  = 1;
             lineIdx = MAP_MSG_LINE_MAX;
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
             pcTerminated = true;
 #endif
             break;
@@ -1181,9 +1228,9 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
         default:
             strLength--;
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
             /* NTSC-J: an SJIS pair draws one 12x16 kanji cell from the PC
-             * atlas — same SPRT/FT4 shape as the Latin glyphs, different
+             * atlas вЂ” same SPRT/FT4 shape as the Latin glyphs, different
              * uv/page/clut. Absent glyphs advance silently. */
             if (Pc_LangSjisActive() && Pc_KanjiIsLead((u8)charCode) && ((u8*)mapMsg)[1] != '\0')
             {
@@ -1191,7 +1238,7 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
                 int            kU, kV;
                 unsigned short kClut;
 
-                if (Pc_KanjiCell((u16)(((u32)(u8)charCode << 8) | ((u8*)mapMsg)[1]),
+                if (!hideCaption && Pc_KanjiCell((u16)(((u32)(u8)charCode << 8) | ((u8*)mapMsg)[1]),
                                  &kPage, &kU, &kV, &kClut))
                 {
                     if (s_MsgScale != Q12(1.0f))
@@ -1216,6 +1263,7 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
                         *((u16*)&glyphPoly->u2) = (u16)(kU + FONT_12X16_GLYPH_SIZE_X + (kV << 8));
                         *((u16*)&glyphPoly->u3) = (u16)(kU + FONT_12X16_GLYPH_SIZE_X + ((kV + 15) << 8));
 
+                        MARK_GLYPH(glyphPoly);
                         addPrim(ot, glyphPoly);
                         GsOUT_PACKET_P = (PACKET*)glyphPoly + sizeof(POLY_FT4);
                     }
@@ -1224,6 +1272,7 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
                         glyphSprt              = (SPRT*)packet;
                         *((u32*)&glyphSprt->w) = 0x10000C;
 
+                        MARK_GLYPH(glyphSprt);
                         addPrimFast(ot, glyphSprt, 4);
                         *((u32*)&glyphSprt->r0)   = color;
                         *((u32*)(&glyphSprt->x0)) = (u16)glyphPosX + (glyphPosY << 16);
@@ -1244,7 +1293,7 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
 
                 if (strLength <= 0)
                 {
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
                     if (pcBudgetMax)
                     {
                         result = Pc_MapMsgPageBreak(pcPageBase, mapMsg, g_StringColorId, result);
@@ -1286,6 +1335,11 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
                     page      = g_FontLayout->tpageBase + (row / g_FontLayout->rowsPerPage);
                     temp_a0   = (idx % FONT_12X16_ATLAS_COLUMN_COUNT) * FONT_12X16_GLYPH_SIZE_X;
 
+                    if (hideCaption)
+                    {
+                        glyphPosX += charWidth;
+                        continue;
+                    }
                     if (s_MsgScale != Q12(1.0f))
                     {
                         Pc_MsgGlyphQuad(ot, &packet, glyphPosX, drawY, (u32)temp_a0, (u32)vTop,
@@ -1308,6 +1362,7 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
                         *((u16*)&glyphPoly->u2) = (u16)(temp_a0 + FONT_12X16_GLYPH_SIZE_X + (vTop << 8));        // `u2`, `v2`.
                         *((u16*)&glyphPoly->u3) = (u16)(temp_a0 + FONT_12X16_GLYPH_SIZE_X + ((vTop + 15) << 8)); // `u3`, `v3`.
 
+                        MARK_GLYPH(glyphPoly);
                         addPrim(ot, glyphPoly);
                         GsOUT_PACKET_P = (PACKET*)glyphPoly + sizeof(POLY_FT4);
                     }
@@ -1318,6 +1373,7 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
                         glyphSprt              = (SPRT*)packet;
                         *((u32*)&glyphSprt->w) = 0x10000C;
 
+                        MARK_GLYPH(glyphSprt);
                         addPrimFast(ot, glyphSprt, 4);
                         *((u32*)&glyphSprt->r0)   = color;
                         *((u32*)(&glyphSprt->x0)) = temp_a0_2 + (drawY << 16);
@@ -1360,6 +1416,7 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
                 *((u16*)&glyphPoly->u2) = temp_a0 - 0xFF4;
                 *((u16*)&glyphPoly->u3) = temp_a0 - 244;
 
+                MARK_GLYPH(glyphPoly);
                 addPrim(ot, glyphPoly);
                 GsOUT_PACKET_P = (PACKET*)glyphPoly + sizeof(POLY_FT4);
             }
@@ -1373,6 +1430,7 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
                 idx        = charCode - CHARCODE_OFFSET;
                 glyphPosX += FONT_12X16_GLYPH_WIDTHS[idx];
 
+                MARK_GLYPH(glyphSprt);
                 addPrimFast(ot, glyphSprt, 4);
                 *((u32*)&glyphSprt->r0)   = color;
                 *((u32*)(&glyphSprt->x0)) = temp_a0_2 + ((glyphPosY) << 16);
@@ -1393,7 +1451,7 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
             // Stop drawing if length exceeded.
             if (strLength <= 0)
             {
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
                 if (pcBudgetMax)
                 {
                     result = Pc_MapMsgPageBreak(pcPageBase, mapMsg, g_StringColorId, result);
@@ -1410,10 +1468,10 @@ s32 Gfx_MapMsg_StringDraw(char* mapMsg, s32 strLength) // 0x8004AF18
         }
     }
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
     /* Only ~E, ~S and the terminating NUL write `result`; ending the parse on
      * the line bound instead leaves it 0, which Gfx_MapMsg_Draw reads as "still
-     * rolling out" — the message could then never be dismissed (GitHub #85).
+     * rolling out" вЂ” the message could then never be dismissed (GitHub #85).
      * Turn the page instead. */
     if (!pcTerminated)
     {

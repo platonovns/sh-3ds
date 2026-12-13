@@ -56,6 +56,7 @@ void threadJoin(Thread p,uint64_t timeout){(void)timeout;Worker *w=p;assert(!pth
 void threadFree(Thread p){free(p);}
 void *linearAlloc(unsigned n){linear_count++;return malloc(n);}
 void linearFree(void *p){assert(cleared && (!scenario || joined || scenario==4));assert(linear_count);--linear_count;freed++;free(p);}
+void game3ds_lower_backlight_tick(void){}
 void game_fmv_platform_begin(void){}
 void game_fmv_platform_end(uint64_t began){(void)began;assert(cleared);ended++;}
 void game3ds_recoverable(const char *operation,int32_t detail){(void)operation;(void)detail;}
@@ -103,29 +104,44 @@ void ndspChnWaveBufClear(int ch)
 uint16_t ndspChnGetWaveBufSeq(int ch){assert(ch==1);update();return seq;}
 uint32_t ndspChnGetSamplePos(int ch){assert(ch==1);update();return position;}
 void DSP_FlushDataCache(void *p,unsigned n){assert(p && n<=FMV_AUDIO_FRAMES*4);}
+static uint32_t movie_lba;
 int __real_PsxDisc_ReadRawSector(PsxDisc *,uint32_t,void *);
 int __wrap_PsxDisc_ReadRawSector(PsxDisc *d,uint32_t lba,void *p)
 {
-    if(scenario==6 && lba>=0x2b72f && lba<0x2b72f+1190)return PD_IO;
+    if(scenario==6 && lba>=movie_lba && lba<movie_lba+1190)return PD_IO;
     int r=__real_PsxDisc_ReadRawSector(d,lba,p);
-    if(scenario==7 && lba==0x2b72f)((uint8_t *)p)[28]=2;
-    if(scenario==8 && lba==0x2b72f)((uint8_t *)p)[60]=0;
+    if(scenario==7 && lba==movie_lba)((uint8_t *)p)[28]=2;
+    if(scenario==8 && lba==movie_lba)((uint8_t *)p)[60]=0;
     return r;
 }
 #include "../source/game_fmv.c"
+const char *game_disc_bin(void) { return getenv("SH_TEST_BIN"); }
+const char *game_disc_cue(void) { return getenv("SH_TEST_CUE"); }
 int main(int argc,char **argv)
 {
-    assert(argc==2);scenario=strtoul(argv[1],NULL,0);main_id=pthread_self();
+    assert(argc==2);main_id=pthread_self();
+    PsxDisc disc;
+    ShDisc sh;
+    FmvEntry entry;
+    assert(!PsxDisc_Open(&disc,game_disc_bin(),game_disc_cue()));
+    assert(!ShDisc_Init(&sh,&disc));
+    assert(!fmv_entry(&sh,2056,0,&entry));
+    movie_lba=entry.lba;
+    scenario=strtoul(argv[1],NULL,0);
+    PsxDisc_Close(&disc);
     /* Synthetic colors verify rotation, BGR and all four presentation edges. */
     uint8_t *pattern=calloc(1,FMV_RGB_BYTES);assert(pattern);
-    const unsigned xy[4][2]={{0,0},{319,0},{0,207},{319,207}};
-    for(unsigned i=0;i<4;i++) {
-        unsigned offset=(xy[i][1]*320+xy[i][0])*3;pattern[offset]=10+i;pattern[offset+1]=20+i;pattern[offset+2]=30+i;
+    const unsigned xy[8][2]={{2,0},{317,0},{2,207},{317,207},{0,0},{319,0},{0,207},{319,207}};
+    for(unsigned i=0;i<8;i++) {
+        unsigned offset=(xy[i][1]*320+xy[i][0])*3;pattern[offset]=4+i;pattern[offset+1]=8+i;pattern[offset+2]=12+i;
     }
     present(pattern);free(pattern);
-    for(unsigned i=0;i<4;i++) {
+    for(unsigned i=0;i<8;i++) {
         unsigned offset=((xy[i][0]+40)*240+239-(xy[i][1]+16))*3;
-        assert(framebuffer[offset]==30+i && framebuffer[offset+1]==20+i && framebuffer[offset+2]==10+i);
+        /* Sparse colors average to zero. Only the outermost columns
+         * mix 50% glow, the sharp interior must retain its full value. */
+        unsigned divisor=i<4?1:2;
+        assert(framebuffer[offset]==(12+i)/divisor && framebuffer[offset+1]==(8+i)/divisor && framebuffer[offset+2]==(4+i)/divisor);
     }
     assert(framebuffer[0]==0 && framebuffer[sizeof(framebuffer)-1]==0);swaps=0;atomic_store(&tick,0);
     int r=game_fmv_play(scenario==10?0:2056,0);
@@ -134,6 +150,26 @@ int main(int argc,char **argv)
     assert(r==expected);assert(!linear_count && !hooked);
     if(scenario==0 || scenario==2 || scenario==5)assert(swaps>0 && joined && ended);
     if(scenario==2)assert(resumed);
+    if(scenario==0) {
+        assert(movie_count==1 && strstr(movie_records[0],"id:2056,result:0,error:0,"));
+        assert(strstr(movie_records[0],",play_us:") && strstr(movie_records[0],",present_us:"));
+        Movie *fixture=calloc(1,sizeof(*fixture));assert(fixture);
+        for(unsigned i=1;i<=5;i++) {
+            fixture->stream.entry.id=2056+i;
+            report(fixture,GAME_FMV_SKIPPED);
+        }
+        free(fixture);
+        FILE *out=tmpfile();assert(out);
+        game_fmv_route_report(out);rewind(out);
+        char line[384];
+        for(unsigned i=0;i<4;i++) {
+            unsigned index,id;int result;
+            assert(fgets(line,sizeof(line),out));
+            assert(sscanf(line,"movie_%u=id:%u,result:%d,",&index,&id,&result)==3);
+            assert(index==i && id==2061-i && result==GAME_FMV_SKIPPED);
+        }
+        assert(!fgets(line,sizeof(line),out));fclose(out);
+    }
     printf("scenario=%u result=%d frames=%u joined=%u cleared=%u freed=%u end=%u fallback=%u presentation=PASS PASS\n",scenario,r,swaps,joined,cleared,freed,ended,fallback);
     return 0;
 }

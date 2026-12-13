@@ -12,6 +12,10 @@
 
 s8* D_800C15B0;
 s8 D_800C15B4; /* Current byte-stream mesh index, reset by Bone_ModelIdxGet. */
+#ifdef SH_3DS_GAME
+#include "maps/characters/harry.h"
+int g_3dsHideHarryFpsHead;
+#endif
 
 // ========================================
 // BONES AND SKELETONS
@@ -419,6 +423,11 @@ void func_80045534(s_Skeleton* skel, GsOT* ot, s32 arg2, GsCOORDINATE2* boneCoor
         if (curBone->bone.modelInfo.field_0 >= 0)
         {
             Vw_CoordToWorldAndViewMatrices(&boneCoords[(u8)curBone->bone.idx], &worldMat, &viewMat);
+#ifdef SH_3DS_GAME
+            /* Keep the head transform for eye tracking, skip both mesh paths. */
+            if (g_3dsHideHarryFpsHead && ((u8)curBone->bone.idx == HarryBone_Head || (u8)curBone->bone.idx >= 18))
+                continue;
+#endif
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
             if (drawScale != Q12(1.0f))
             {
@@ -458,19 +467,34 @@ void func_80045534(s_Skeleton* skel, GsOT* ot, s32 arg2, GsCOORDINATE2* boneCoor
                     g_PsxActorDepth = 0;
                 }
             }
+#elif defined(SH_3DS_GAME) && defined(SH_PLAYTEST)
+            extern int old_bone_part(s_LinkedBone*, GsOT*, int, MATRIX*, MATRIX*, u16);
+            int batched = old_bone_part(curBone, ot, arg2, &viewMat, &worldMat, arg5);
+            if (!batched)
+                func_80057090(&curBone->bone.modelInfo, ot, arg2, &viewMat, &worldMat, arg5);
 #else
             func_80057090(&curBone->bone.modelInfo, ot, arg2, &viewMat, &worldMat, arg5);
 #endif
 
             if (g_WorldEnvWork.isFogEnabled)
             {
-                gte_SetRotMatrix(&viewMat);
-                gte_SetTransMatrix(&viewMat);
-                gte_ldvxy0_Zero();
-                gte_ldvz0();
-                gte_rtps();
-                gte_stsxy(&sp60);
-                temp_a1 = gte_stSZ3();
+#if defined(SH_3DS_GAME) && defined(SH_PLAYTEST)
+                if (batched)
+                {
+                    extern int old_bone_origin(const MATRIX*, DVECTOR*);
+                    temp_a1 = old_bone_origin(&viewMat, &sp60);
+                }
+                else
+#endif
+                {
+                    gte_SetRotMatrix(&viewMat);
+                    gte_SetTransMatrix(&viewMat);
+                    gte_ldvxy0_Zero();
+                    gte_ldvz0();
+                    gte_rtps();
+                    gte_stsxy(&sp60);
+                    temp_a1 = gte_stSZ3();
+                }
 
                 if (sp60.vx < var_s5)
                 {

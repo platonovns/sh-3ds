@@ -1,4 +1,7 @@
 #include "game.h"
+#ifdef SH_3DS_GAME
+#include "stereo_depth.h"
+#endif
 #include "inline_no_dmpsx.h"
 
 #include <psyq/gtemac.h>
@@ -1711,6 +1714,11 @@ bool func_800611C0(POLY_FT4** poly, s32 idx) // 0x800611C0
     gte_stsxy(&ptr->field_16C);
     gte_stsz(&ptr->field_164);
 
+#ifdef SH_3DS_GAME
+    // Type 2 has landed. Keep the four ground-plane depths before AVSZ
+    // replaces the first one for the original OT, fade and fog calculations.
+    const s32 groundZ0 = ptr->field_158;
+#endif
     ptr->field_158 = (ptr->field_158 + ptr->field_15C + ptr->field_160 + ptr->field_164) >> 2;
 
     if ((ptr->field_158 - 8) <= 0 || ((ptr->field_158 - 8) >> 3) >= ORDERING_TABLE_SIZE)
@@ -1730,6 +1738,16 @@ bool func_800611C0(POLY_FT4** poly, s32 idx) // 0x800611C0
 
     *(s32*)&(*poly)->x3 = *(s32*)&ptr->field_16C;
 
+#ifdef SH_3DS_GAME
+    // The full lighting path emits three copies of the very same FT4.
+    // They must stay coincident, including when viewed at a grazing angle.
+    if (stereo_strength)
+    {
+        unsigned layers = (g_SysWork.field_2388.field_154.effectsInfo_0.field_0.field_0 & 3) ? 1 : 3;
+        for (unsigned layer = 0; layer < layers; ++layer)
+            stereo_record(*poly + layer, groundZ0, ptr->field_15C, ptr->field_160, ptr->field_164);
+    }
+#endif
     ptr->field_17C = !(g_MapOverlayHdr.unkTable1_4C[idx].field_C.s_1.field_0 & 8) << 5;
 
     if (g_MapOverlayHdr.unkTable1_4C[idx].field_B == 3)

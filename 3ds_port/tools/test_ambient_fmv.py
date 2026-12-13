@@ -12,6 +12,7 @@ driver = r'''
 #include <assert.h>
 #include <stdio.h>
 typedef uint16_t u16;
+#define FMV_OLD_TEST 1
 #define FMV_WIDTH 320
 #define FMV_HEIGHT 208
 #define GFX_TOP 0
@@ -42,6 +43,23 @@ int main(void) {
         assert(fb[i]==65 && fb[i+1]==65 && fb[i+2]==65);
     }
     assert(fb[(100*240+239-100)*3]==rgb[((100-16)*320+(100-40))*3+2]);
+    static uint8_t expected[sizeof(fb)],bgr[320*208*3];
+    unsigned seed=9182;
+    for(unsigned n=0;n<128;n++) {
+        unsigned top=n<3?0:n%71,end=n==0?0:n==1?1:n==2?208:208-(n*7)%98;
+        for(unsigned y=0;y<208;y++)for(unsigned x=0;x<320;x++)for(unsigned c=0;c<3;c++) {
+            seed=1664525u*seed+1013904223u;
+            uint8_t v=seed>>24;
+            if(y<top || y>=end || (y+n)%37==0)v&=3;
+            rgb[3*(y*320+x)+c]=bgr[3*(x*208+207-y)+2-c]=v;
+        }
+        present(rgb);
+        memcpy(expected,fb,sizeof(fb));
+        memset(fb,0xaa,sizeof(fb));
+        present_old(bgr);
+        assert(!memcmp(expected,fb,sizeof(fb)));
+    }
+    puts("PASS: 128 rotated BGR frames match original output including ambient margins");
     puts("PASS: FMV 2px blend, sharp center, averaged margins and full-width black bars");
 }
 '''

@@ -1,4 +1,19 @@
 #include "game.h"
+#if defined(SH_3DS_GAME) && defined(SH_PLAYTEST)
+#include "game_profile.h"
+unsigned old_bone_counts[3];
+typedef struct { uint64_t start; unsigned id; } AbScope;
+static inline void ab_finish(AbScope *scope) {
+    if(scope->start)ab_add(scope->id,scope->start);
+}
+#define AB_SCOPE(k) AbScope ab_scope __attribute__((cleanup(ab_finish)))={game_prof_begin(),k}
+#else
+#define AB_SCOPE(k)
+#endif
+#ifdef SH_3DS_GAME
+#include "game_controls.h"
+#include "game3ds.h"
+#endif
 #include "inline_no_dmpsx.h"
 #ifdef SH_3DS_PORT
 #include "game_display.h"
@@ -157,11 +172,11 @@ static s32 s_pcOtTagBase = 0;
     } while (0)
 
 /* Whole-town mode (Pc_WholeMapDrawActive): the visible-square radius is set
- * by the per-poly far drop (min(fog.farDistance, 0x79C<<(shift+2) ≈ 61u)),
- * NOT by shader fog — lift it so distant blocks submit. Polys past 128u wrap
+ * by the per-poly far drop (min(fog.farDistance, 0x79C<<(shift+2) в‰€ 61u)),
+ * NOT by shader fog вЂ” lift it so distant blocks submit. Polys past 128u wrap
  * the s16 view-Z scratch negative and would hit the `<= 0` drop; rescue them
  * into the last OT bucket. Per-pixel GL depth reads the same slots as u16
- * (PsyX_SetNextPrimSz), so ordering stays correct — only the PSX OT bucket
+ * (PsyX_SetNextPrimSz), so ordering stays correct вЂ” only the PSX OT bucket
  * is approximated. Both are no-ops when the mode is off. */
 #define SH_WHOLEMAP_FARCAP(cap)                                                 \
     do {                                                                        \
@@ -170,7 +185,7 @@ static s32 s_pcOtTagBase = 0;
     } while (0)
 /* STRICT `< 0`, not `<= 0`: wrapped far depths (>=128u) are always negative
  * (SZ3 saturates at 0xFFFF before a second s16 wrap), while a poly fully
- * BEHIND the camera has SZ3 min-clamped to exactly 0 on every vertex — the
+ * BEHIND the camera has SZ3 min-clamped to exactly 0 on every vertex вЂ” the
  * vanilla `<= 0` drop IS the behind-camera cull. Rescuing those projected
  * them through gte_divide(H,0) into +-1024-clamped garbage quads (the
  * "random walls all over the street" of the first whole-map test). */
@@ -179,7 +194,7 @@ static s32 s_pcOtTagBase = 0;
         if ((depth) < 0 && Pc_WholeMapDrawActive())                             \
             (depth) = SH_OT_LAST_DEPTH(shift);                                  \
     } while (0)
-/* True iff this poly was depth-rescued/clamped into the last OT bucket — the
+/* True iff this poly was depth-rescued/clamped into the last OT bucket вЂ” the
  * far band the whole-map mode adds. Gates the far-only render tweaks below so
  * the near scene keeps stock PSX behavior exactly. Depth compare FIRST: this
  * runs per poly in the drawers, and the gate is a cross-TU call. */
@@ -321,7 +336,7 @@ extern void PsyX_SetNextPrimSzActor(unsigned short s0, unsigned short s1, unsign
  * from a GTE scratch slot (screenXy_0[idx], shadow-stored at gte_stsxy3c time)
  * into a prim field, propagate the precise GTE projection along the same path so
  * MakeVertex resolves the prim field BY ADDRESS at draw. Address-exact and
- * deterministic — no slot/ring/closest matching. No-op when PGXP is off or the
+ * deterministic вЂ” no slot/ring/closest matching. No-op when PGXP is off or the
  * source slot is untracked (-> clean affine). */
 /* Only PGXP or the per-pixel flashlight ever store shadow entries, so with
  * both off every copy is a lookup that misses; skip the calls entirely. */
@@ -465,8 +480,25 @@ extern int g_PsyX_UsePerPixelFlashlight;
 #define SH_WHOLEMAP_FAR_POLY(depth, shift) 0
 #define SH_PRECISE_NCLIP(depth, shift) 0
 #define SH_WHOLEMAP_LIT_SZ(sd, i0, i1, i2, i3, depth, shift) ((void)0)
-#define SH_ADDPRIM_MESH(tag, sd, shift, prim) addPrim(&(tag)[((sd)->field_380.s_0.field_18 >> (shift)) >> 2], (prim))
-#define SH_ADDPRIM_LIT(ot, depth, shift, prim, sd, i0, i1, i2, i3) addPrim(&(ot)[((depth) >> (shift)) >> 2], (prim))
+#include "stereo_depth.h"
+#define STEREO_MESH(sd, prim) do { \
+    if(stereo_strength && getlen(prim)>=4) { \
+        unsigned last=(sd)->field_380.s_0.field_13; \
+        stereo_record((prim),(sd)->field_18C[(sd)->field_380.s_0.field_10], \
+            (sd)->field_18C[(sd)->field_380.s_0.field_11], \
+            (sd)->field_18C[(sd)->field_380.s_0.field_12], \
+            (sd)->field_18C[last==255?(sd)->field_380.s_0.field_12:last]); \
+    } \
+} while(0)
+#define SH_ADDPRIM_MESH(tag, sd, shift, prim) do { \
+    STEREO_MESH(sd,prim); \
+    addPrim(&(tag)[((sd)->field_380.s_0.field_18 >> (shift)) >> 2], (prim)); \
+} while(0)
+#define SH_ADDPRIM_LIT(ot, depth, shift, prim, sd, i0, i1, i2, i3) do { \
+    if(stereo_strength)stereo_record((prim),(sd)->screenZ_168[i0],(sd)->screenZ_168[i1], \
+        (sd)->screenZ_168[i2],(sd)->screenZ_168[i3]); \
+    addPrim(&(ot)[((depth) >> (shift)) >> 2], (prim)); \
+} while(0)
 void func_80057228(MATRIX* mat, s32 alpha, SVECTOR* arg2, VECTOR3* arg3);
 #endif
 
@@ -504,7 +536,7 @@ void WorldEnv_Init(void) // 0x80055028
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
 /* "This room is lit by the flashlight rather than by its own lighting."
  *
- * Not a PC invention — it is the game's own dark-room test, lifted verbatim
+ * Not a PC invention вЂ” it is the game's own dark-room test, lifted verbatim
  * from the two places that ask the same question (events_main.c:217 gating
  * button events, game_sys_states.c:835 gating the map screen), minus their
  * shared `&& !isFlashlightOn_15` term, which asks something different: those
@@ -512,7 +544,7 @@ void WorldEnv_Init(void) // 0x80055028
  *
  * field_1C[0]/[1] are the two light slots; either one in dynamic mode means the
  * room is driven by the flashlight. Deliberately NOT field_2 (the per-room
- * glow-halo enable) — that reads 0 in genuinely dark rooms like map3_s05, which
+ * glow-halo enable) вЂ” that reads 0 in genuinely dark rooms like map3_s05, which
  * is the trap the comment at the call site warns about. */
 static int RoomIsFlashlightLitRaw(void)
 {
@@ -596,17 +628,17 @@ void Gfx_2dEffectsDraw(void) // 0x800550D0
          * returns). field_0==1 is only the room's dynamic-light mode (on even
          * with the flashlight stowed, so the cone got stuck on) and field_2 is
          * only the per-room glow-halo enable (0 in rooms like map3_s05 even with
-         * the flashlight on, so the cone never showed) — neither tracks the
+         * the flashlight on, so the cone never showed) вЂ” neither tracks the
          * flashlight itself. field_60 (light pos) is refreshed every frame by
          * Gfx_FlashlightUpdate regardless, so it's valid whenever this is true.
          *
          * Scripted-scene gate: the active cone dims the whole scene to a dark base
          * (fragment shader *= 0.15) so the beam reads as the only light. That's
          * right for dark gameplay rooms but WRONG for any shot the game authored
-         * its own lighting for — the first map0_s00 cutscene came out looking like
+         * its own lighting for вЂ” the first map0_s00 cutscene came out looking like
          * a pitch-dark flashlight area. Worse on a scripted camera that is nowhere
          * near Harry: the dim applies to the whole frame while the only lit cone
-         * points off-screen, so the shot renders nearly black — the same failure
+         * points off-screen, so the shot renders nearly black вЂ” the same failure
          * the FPS flashlight aim had before it was gated (8e84f2938).
          *
          * Pc_ScriptOwnsShot() rather than a second copy of the letterbox test:
@@ -615,7 +647,7 @@ void Gfx_2dEffectsDraw(void) // 0x800550D0
          * the dim while the camera had already stood down for them. One predicate
          * means the camera and the lighting hand back on the same frame. Falls
          * back to the game's normal PSX flashlight rendering (glow halo below). */
-        /* ...and on the ROOM being dark, using the game's own test for it — the
+        /* ...and on the ROOM being dark, using the game's own test for it вЂ” the
          * same one events_main.c:217 and game_sys_states.c:835 use to decide the
          * map is too dark to read. Without this the *= 0.15 dim fires in rooms
          * the game lit itself, so simply having the flashlight out turned a lit
@@ -677,7 +709,7 @@ void Gfx_2dEffectsDraw(void) // 0x800550D0
                 g_PsyX_FlashlightShadowPos[2] = (float)svz;
             }
 
-            /* Beam direction = the flashlight's world direction (field_58 — the same
+            /* Beam direction = the flashlight's world direction (field_58 вЂ” the same
              * vector the per-vertex "ambient" flashlight uses, so it turns with Harry's
              * facing) rotated into view space. Camera +Z only tracked his position, so
              * the cone never turned when he did. Rotation only (it's a direction). */
@@ -721,7 +753,7 @@ void Gfx_2dEffectsDraw(void) // 0x800550D0
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         /* Classic per-pixel style still needs the original subtractive outer
          * mask (func_800414E0 suppresses only its additive center while the
-         * cone is active). Modern replaces the whole PSX glow compositor —
+         * cone is active). Modern replaces the whole PSX glow compositor вЂ”
          * drawing any of it under the stylized cone double-lights into
          * blown-out highlights, so skip it entirely like the pre-calibration
          * builds did. */
@@ -732,7 +764,7 @@ void Gfx_2dEffectsDraw(void) // 0x800550D0
     }
 
     /* Flashlight lens flare (Harry's chest glare) + water reflections.
-     * Previously skipped on PC as "water zone rendering" that crashed —
+     * Previously skipped on PC as "water zone rendering" that crashed вЂ”
      * the crash was the DR_MOVE occlusion seeding in func_8008D5A0
      * (hardcoded PSX packet offsets); that part is now PC-skipped inside
      * func_8008D470 and the occlusion readback short-circuits to visible. */
@@ -792,8 +824,8 @@ void Gfx_2dEffectsDraw(void) // 0x800550D0
         setSemiTrans(poly, true);
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         /* Extend fog quad to cover widescreen margins so the overlay is
-         * uniform across the full window.  At 1920x1080 margin ≈ 53 PSX
-         * units, requiring halfW ≈ 213 instead of the original 180. */
+         * uniform across the full window.  At 1920x1080 margin в‰€ 53 PSX
+         * units, requiring halfW в‰€ 213 instead of the original 180. */
         {
             const s16 halfW = Pc_OverlayQuadHalfW();
             const s16 halfH = Pc_OverlayQuadHalfH();
@@ -870,7 +902,7 @@ void func_80055330(u8 arg0, s32 arg1, u8 arg2, s32 tintR, s32 tintG, s32 tintB, 
     g_WorldEnvWork.field_26            = (tintB * arg1) >> 17;
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     /* Console color overrides, applied per-output so they're independent:
-     *   `fl` tints field_2C (the per-vertex directional/point light — what the
+     *   `fl` tints field_2C (the per-vertex directional/point light вЂ” what the
      *        flashlight casts on surfaces),
      *   `wl` tints worldTintColor + field_24..26 (the flat ambient world tint).
      * Each scales the map's value by the chosen color so brightness is kept. */
@@ -1014,12 +1046,12 @@ void func_800554C4(s32 arg0, s16 arg1, GsCOORDINATE2* coord0, GsCOORDINATE2* coo
         extern VECTOR3 g_PcFlashlightShadowWorld;
         extern int     Pc_ScriptOwnsScene(void);
         /* Only aim the flashlight from the FPS eye when the FPS camera is
-         * ACTUALLY the view — i.e. NOT while a script/cutscene owns the scene.
+         * ACTUALLY the view вЂ” i.e. NOT while a script/cutscene owns the scene.
          * Pc_ScriptOwnsScene() is the same predicate that stands the FPS camera
          * down (game_main.c): during a cutscene the view is the cinematic DMS
          * camera, but g_PcFpsCam (the config mode) stays set, so gating this
          * override only on g_PcFpsCam pointed the light along the stale FPS
-         * eye/forward instead of the game's DMS light — the dark amusement-park
+         * eye/forward instead of the game's DMS light вЂ” the dark amusement-park
          * Cybil cutscenes rendered mostly black (the flashlight lit the wrong
          * direction). Fall back to the game's own field_58/field_60 for
          * scripted scenes, exactly as the classic camera does. */
@@ -1039,6 +1071,15 @@ void func_800554C4(s32 arg0, s16 arg1, GsCOORDINATE2* coord0, GsCOORDINATE2* coo
     }
 #endif
 
+#ifdef SH_3DS_GAME
+    if(game3ds_camera_mode()==3 && Game3ds_AltCameraActive() && g_SysWork.field_2388.isFlashlightOn_15) {
+        extern VECTOR3 g_TpsCamPos,g_TpsCamFwd;
+        g_WorldEnvWork.field_58.vx=g_TpsCamFwd.vx;
+        g_WorldEnvWork.field_58.vy=g_TpsCamFwd.vy;
+        g_WorldEnvWork.field_58.vz=g_TpsCamFwd.vz;
+        g_WorldEnvWork.field_60=g_TpsCamPos;
+    }
+#endif
     vwVectorToAngle(&g_WorldEnvWork.field_6C, &g_WorldEnvWork.field_58);
     g_WorldEnvWork.field_4C = arg0 >> 8;
     func_80055648(arg0, &g_WorldEnvWork.field_58);
@@ -1255,7 +1296,7 @@ u8 func_80055A50(s32 arg0) // 0x80055A50
 /* World-fog "keep" factor in [0..256] for a blood prim at screen-depth z: 256 near
  * (no fog), 0 far (full fog). The layered ADDITIVE blood layers (GL_ONE,GL_ONE) keep
  * adding red into the distance regardless of depth, visually overpowering the color fog
- * func_80055A90 already applies — so distant blood stays vivid while the world around it
+ * func_80055A90 already applies вЂ” so distant blood stays vivid while the world around it
  * grays out. Multiplying the additive layer color by this (>>8) fades it toward black at
  * the SAME rate as world geometry (same fogRamp), so it disappears into the fog. */
 /* Fog colour for AVERAGE-blended PC prims (the bullet decals). An average
@@ -1554,7 +1595,7 @@ u8 func_80055F08(SVECTOR3* arg0, SVECTOR3* arg1, MATRIX* mat) // 0x80055F08
 // ========================================
 
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
-/* PC: use LmHeader_FixOffsets_PC from lm_reformat.c which handles 32→64-bit struct conversion */
+/* PC: use LmHeader_FixOffsets_PC from lm_reformat.c which handles 32в†’64-bit struct conversion */
 extern void LmHeader_FixOffsets_PC(s_LmHeader* lmHdr);
 
 void LmHeader_FixOffsets(s_LmHeader* lmHdr) // 0x800560FC
@@ -1769,14 +1810,14 @@ void func_800566B4(s_LmHeader* lmHdr, s_FsImageDesc* images, s8 unused, s32 star
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         /* Fs_FindNextFile returns NO_VALUE for a missing TIM name; enqueuing
          * that gave info = &g_FileTable[0xFFFFFFFF], a non-canonical pointer
-         * Windows reports as a read at 0xFFFFFFFFFFFFFFFF — the whole
+         * Windows reports as a read at 0xFFFFFFFFFFFFFFFF вЂ” the whole
          * sewer/save-load crash family (SewerCrash*.log, SaveLoad.log). PSX
          * read garbage table bytes and limped on; skip the file instead. */
         {
             s32 timFileIdx = Fs_FindNextFile(filename, 0, startIdx);
             if (timFileIdx == NO_VALUE)
             {
-                SH_DBG("[FSQ] material TIM '%.8s' not in file table — skipping load", filename);
+                SH_DBG("[FSQ] material TIM '%.8s' not in file table вЂ” skipping load", filename);
             }
             else
             {
@@ -1891,7 +1932,7 @@ int g_PcInteriorMatSync = 0;
 /* Force every prim bound to material `matIdx` to the untextured sentinel (32,
  * same value the no-material case uses). A material whose VRAM page was stolen
  * for a nearer chunk has texture==NULL but its field_E still points at that
- * page, which now holds another chunk's 4bpp texture+CLUT — drawing it sampled
+ * page, which now holds another chunk's 4bpp texture+CLUT вЂ” drawing it sampled
  * the wrong page (the interior "rainbow"). Rendering it flat instead matches
  * vanilla's out-of-pool chunks (which simply go untextured/black). */
 static void Model_MaterialUntexture(s_ModelHeader* modelHdr, s32 matIdx)
@@ -1968,7 +2009,7 @@ void Lm_MaterialFlagsApply(s_LmHeader* lmHdr) // 0x80056954
         /* Reaching here during an interior sync means this material IS resident
          * (the texture==NULL case untextured its prims and continued above). Its
          * VRAM page may have been stolen and then returned to the SAME slot, so
-         * field_E == field_F and the change-detection wouldn't re-apply the page —
+         * field_E == field_F and the change-detection wouldn't re-apply the page вЂ”
          * leaving the prims we set to the untextured sentinel (field_6_0=32) stuck
          * flat forever (the "some interiors render untextured" report). Force the
          * page re-apply while syncing so a returned page re-textures its prims;
@@ -1989,7 +2030,7 @@ void Lm_MaterialFlagsApply(s_LmHeader* lmHdr) // 0x80056954
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
                     /* A v7 spine has meshCount==0, so the bake above touches no
                      * prims. Bake the same material state into the wide part's
-                     * prims (no-op for stock v6 — IsWide false). Without it the
+                     * prims (no-op for stock v6 вЂ” IsWide false). Without it the
                      * wide prims keep field_6_0==0 and sample VRAM page 0. */
                     if (Pc_WideLm_IsWide(&lmHdr->modelHdrs[j]))
                     {
@@ -2009,6 +2050,10 @@ void Lm_MaterialFlagsApply(s_LmHeader* lmHdr) // 0x80056954
 
 void Model_MaterialFlagsApply(s_ModelHeader* modelHdr, s32 arg1, const s_Material* mat, s32 matFlags) // 0x80056A88
 {
+#ifdef SH_3DS_GAME
+    extern void room_material_changed(const void *);
+    if(matFlags)room_material_changed(modelHdr);
+#endif
     u16           field_14;
     u16           field_16;
     s_MeshHeader* curMeshHdr;
@@ -2069,7 +2114,7 @@ void Lm_MaterialRefCountDec(s_LmHeader* lmHdr) // 0x80056BF8
 
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     /* Unused-map path (map6_s05): its LM file never loads, so the header
-     * keeps junk/sentinel bytes — materials can be NO_VALUE and the walk
+     * keeps junk/sentinel bytes вЂ” materials can be NO_VALUE and the walk
      * below dereferences -1. Gate on the header magic like Bone_ModelAssign
      * and Lm_ModelFind already do. */
     if (lmHdr == NULL || lmHdr->magic != LM_HEADER_MAGIC)
@@ -2293,7 +2338,7 @@ void Gfx_FogOverlayQuadDraw(s16 arg0, s16 arg1, s16 arg2, s16 arg3, s32 arg4, s3
  * part that silently fails to draw is indistinguishable from one that was never
  * asked to. These carry the subject down: world_draw.c stamps the chara, this
  * file stamps the model, and the prim builder reports what became of its prims.
- * Read-only — the probe counts rejects the chain already makes. */
+ * Read-only вЂ” the probe counts rejects the chain already makes. */
 int g_PcCharaPrimProbe       = 0; /* e_CharaId to trace, 0 = off */
 int g_PcCharaPrimProbeActive = 0; /* set while that chara's skeleton is drawing */
 
@@ -2309,7 +2354,7 @@ static s64                  s_charaPrimProbeDet   = 0;
  * winding of every triangle the bone draws, which every backface test on both
  * the PGXP and integer paths then rejects wholesale. That is the one signature
  * that separates "the transform is mirrored" from "this part legitimately
- * faces away from the camera" — the counters alone cannot tell them apart. */
+ * faces away from the camera" вЂ” the counters alone cannot tell them apart. */
 static s64 CharaPrimProbe_Det3(const MATRIX* m)
 {
     return (s64)m->m[0][0] * ((s64)m->m[1][1] * m->m[2][2] - (s64)m->m[1][2] * m->m[2][1])
@@ -2385,7 +2430,7 @@ void func_80057090(s_ModelInfo* modelInfo, GsOT* arg1, s32 arg2, MATRIX* viewMat
 
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     /* v7 high-poly model: draw the dense wide geometry instead of the stock
-     * chain. Registry-gated — false for every stock v6 model, so those fall
+     * chain. Registry-gated вЂ” false for every stock v6 model, so those fall
      * through to the unchanged dispatch below. */
     if (Pc_WideLm_IsWide(modelHdr))
     {
@@ -2614,6 +2659,7 @@ void func_8005759C(s_MeshHeader* meshHdr, s_GteScratchData* scratchData, s32 ver
 
 void func_80057658(s_MeshHeader* meshHdr, s32 offset, s_GteScratchData* scratchData, SVECTOR3* arg3, SVECTOR* arg4) // 0x80057658
 {
+    AB_SCOPE(AB_LIGHT);
     s32       geomOffsetX;
     s32       geomOffsetY;
     s32       geomScreen;
@@ -2664,6 +2710,24 @@ void func_80057658(s_MeshHeader* meshHdr, s32 offset, s_GteScratchData* scratchD
         gte_SetRotMatrix_Row0_1(mat->m);
 
         end = &var_t0[scratchData->field_3A0.count];
+#ifdef SH_3DS_GAME
+        extern int old_light;
+        extern unsigned char old_light_value(int,int,int,int,int);
+        if (old_light && end > var_t0 &&
+            &meshHdr->normals[meshHdr->normalCount] - curNormal > 4)
+        {
+            do {
+                extern unsigned old_lights;
+                old_lights++;
+                u8 index = *var_t0;
+                s16 x = scratchData->screenXy_0[index].vx - scratchData->field_3AC.vx;
+                s16 y = scratchData->screenXy_0[index].vy - scratchData->field_3AC.vy;
+                s16 z = scratchData->field_18C[index] - scratchData->field_3AC.vz;
+                *var_t0++ = old_light_value(x,y,z,temp_t9,temp_t2);
+            } while (var_t0 < end);
+            continue;
+        }
+#endif
 
         mat->m[2][0] = scratchData->screenXy_0[*var_t0].vx - scratchData->field_3AC.vx;
         mat->m[2][1] = scratchData->screenXy_0[*var_t0].vy - scratchData->field_3AC.vy;
@@ -2792,6 +2856,11 @@ void func_80057A3C(s_MeshHeader* meshHdr, s32 offset, s_GteScratchData* scratchD
 
 void func_80057B7C(s_MeshHeader* meshHdr, s32 offset, s_GteScratchData* scratchData, MATRIX* mat) // 0x80057B7C
 {
+    AB_SCOPE(AB_XFORM);
+#if defined(SH_3DS_GAME) && defined(SH_PLAYTEST)
+    extern unsigned ab_inputs;
+    if(ab_scope.start)ab_inputs+=meshHdr->vertexCount;
+#endif
     DVECTOR* screenXy;
     s16*     temp_a2;
     s32      temp_s2;
@@ -2802,7 +2871,7 @@ void func_80057B7C(s_MeshHeader* meshHdr, s32 offset, s_GteScratchData* scratchD
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     /* The per-vertex depths below live in s16 slots; a GTE SZ >= 32768
      * reads back negative, passes the `< (1 << depthShift)` fog test and
-     * indexes fogRamp[] with a large NEGATIVE value — garbage fog bytes
+     * indexes fogRamp[] with a large NEGATIVE value вЂ” garbage fog bytes
      * that corrupted character vertex colors (this was the reason Harry's
      * gameplay render disabled fog entirely). Read the depth as u16:
      * negative-as-stored is just "very far" -> full fog, and the taken
@@ -2814,6 +2883,28 @@ void func_80057B7C(s_MeshHeader* meshHdr, s32 offset, s_GteScratchData* scratchD
     SetRotMatrix(mat);
     SetTransMatrix(mat);
 
+    int initialOffset = offset;
+#ifdef SH_3DS_GAME
+    extern int old_geometry;
+    extern void old_project_prefix(DVECTOR*, short*, int);
+    if (old_geometry && meshHdr->vertexCount >= 12)
+    {
+        // Only complete triples. Keep the original padded last triple and
+        // its predecessor for CP2 register state and scratch side effects.
+        int prefix = (meshHdr->vertexCount - 4) / 3 * 3;
+        s16* z = &scratchData->field_18C[offset];
+        extern unsigned old_vertices;
+        old_vertices += prefix;
+        old_project_prefix(&scratchData->screenXy_0[offset], z, prefix);
+        if (g_WorldEnvWork.isFogEnabled)
+        {
+            for (int i = 0; i < prefix; ++i)
+                scratchData->field_252[offset+i] = z[i] < (1 << temp_s2) ?
+                    g_WorldEnvWork.fogRamp[(z[i] * 128) >> temp_s2] : 0xFF;
+        }
+        offset += prefix;
+    }
+#endif
     screenXy = &scratchData->screenXy_0[offset];
 
     *(s32*)&scratchData->field_380.field_0.m[0][0] = *(s32*)&screenXy[0];
@@ -2845,7 +2936,7 @@ void func_80057B7C(s_MeshHeader* meshHdr, s32 offset, s_GteScratchData* scratchD
     if (g_WorldEnvWork.isFogEnabled)
     {
         for (;
-             screenXy < &scratchData->screenXy_0[meshHdr->vertexCount + offset];
+             screenXy < &scratchData->screenXy_0[meshHdr->vertexCount + initialOffset];
              screenXy += 3, temp_a2 += 3, var_t1 += 3)
         {
             *(s32*)&scratchData->field_380.field_0.m[0][0] = *(s32*)&screenXy[0];
@@ -2889,7 +2980,7 @@ void func_80057B7C(s_MeshHeader* meshHdr, s32 offset, s_GteScratchData* scratchD
     }
     else
     {
-        for (; screenXy < &scratchData->screenXy_0[meshHdr->vertexCount + offset]; screenXy += 3, temp_a2 += 3)
+        for (; screenXy < &scratchData->screenXy_0[meshHdr->vertexCount + initialOffset]; screenXy += 3, temp_a2 += 3)
         {
             *(s32*)&scratchData->field_380.field_0.m[0][0] = *(s32*)&screenXy[0];
             *(s32*)&scratchData->field_380.field_0.m[1][1] = *(s32*)&screenXy[1];
@@ -2913,6 +3004,11 @@ void func_80057B7C(s_MeshHeader* meshHdr, s32 offset, s_GteScratchData* scratchD
 
 void Gfx_MeshDraw(s_MeshHeader* meshHdr, s_GteScratchData* scratchData, GsOT_TAG* tag, bool arg3) // 0x8005801C
 {
+    AB_SCOPE(AB_MESH);
+#if defined(SH_3DS_GAME) && defined(SH_PLAYTEST)
+    extern unsigned ab_faces;
+    if(ab_scope.start)ab_faces+=meshHdr->primitiveCount;
+#endif
     s32          sp10;
     s32          sp14;
     s32          sp18;
@@ -3005,7 +3101,7 @@ void Gfx_MeshDraw(s_MeshHeader* meshHdr, s_GteScratchData* scratchData, GsOT_TAG
      * native FOV (with ortho stretching to fill vertically). */
     {
         /* Multiply by PSX_NTSC_PIXEL_ASPECT (1.09375) to match
-         * PsyCross's hor+ ortho — see PsyX_render.cpp commit 9c502de.
+         * PsyCross's hor+ ortho вЂ” see PsyX_render.cpp commit 9c502de.
          * Without this factor, polygons in the ~9.4% horizontal slice
          * exposed by the pixel-aspect compensation get culled by this
          * per-poly visibility bound even though they'd render. This is
@@ -4002,7 +4098,7 @@ __block1530:
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
             /* PSX command byte 0x3C lands in p1/p2/p3 which PsyCross reads as
              * per-vertex fog factor. Zero them so no-fog maps render unfogged.
-             * pad2 carries v0's fog on PC — zero it too (no fog here). */
+             * pad2 carries v0's fog on PC вЂ” zero it too (no fog here). */
             poly0->p1 = 0;
             poly0->p2 = 0;
             poly0->p3 = 0;
@@ -4271,7 +4367,7 @@ void func_80059E34(u32 arg0, s_MeshHeader* meshHdr, s_GteScratchData* scratchDat
 
     poly                        = (POLY_FT4*)GsOUT_PACKET_P;
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
-    /* Same per-poly visibility bound as Gfx_MeshDraw (line 1979) —
+    /* Same per-poly visibility bound as Gfx_MeshDraw (line 1979) вЂ”
      * applied at the second mesh-render path. Apply hor+ +
      * pixel-aspect formula here too or polys get culled at edges
      * even with the other fix in place. */
@@ -4410,6 +4506,9 @@ void func_80059E34(u32 arg0, s_MeshHeader* meshHdr, s_GteScratchData* scratchDat
             tag0 = &tag[var_t2 >> (arg3 + 2)];
         }
 
+#ifdef SH_3DS_PORT
+        STEREO_MESH(scratchData,poly);
+#endif
         addPrim(tag0, poly);
         poly++;
     }
@@ -4417,7 +4516,53 @@ void func_80059E34(u32 arg0, s_MeshHeader* meshHdr, s_GteScratchData* scratchDat
     GsOUT_PACKET_P = (PACKET*)poly;
 }
 
+#if defined(SH_3DS_GAME) && defined(SH_PLAYTEST)
+#include "old_bone_matrix.h"
+static void old_actor_point_light(s_GteScratchData*,q19_12);
+static void actor_lit_meshes(s_ModelInfo*, GsOT_TAG*, bool, MATRIX*, int);
+
+// Only omit emulation of intermediate FIFO state between two ordinary
+// lit parts. The successor loads fresh transforms, projects vertices and
+// (when lit) sets up its own NCT. End parts and special materials retain
+// their original dispatch, including all final register writes.
+static int old_bone_eligible(const s_LinkedBone *b)
+{
+    if (!b || b->bone.modelInfo.field_0 < 0) return 0;
+    const s_ModelHeader *h = b->bone.modelInfo.modelHdr;
+    return h && h->field_B_0 && !h->field_B_4 && h->meshCount &&
+           h->meshHdrs[0].vertexCount && (!g_WorldEnvWork.field_0 || h->meshHdrs[0].normalCount);
+}
+
+int old_bone_part(s_LinkedBone *b, GsOT *ot, int shift, MATRIX *view, MATRIX *world, u16 palette)
+{
+    extern int old_geometry, old_light;
+    if (!old_geometry || !old_light || !old_bone_eligible(b) || !old_bone_eligible(b->next))
+        return 0;
+    s_WorldEnvWork *e = &g_WorldEnvWork;
+    if (e->field_0 != 0)
+    {
+        if (e->field_0 != 1 && e->field_0 != 2) return 0;
+        old_bone_light(world,e->field_54,&e->field_58,
+                       Q12_TO_Q8(e->field_60.vx)-world->t[0],
+                       Q12_TO_Q8(e->field_60.vy)-world->t[1],
+                       Q12_TO_Q8(e->field_60.vz)-world->t[2],&e->field_74,&e->field_7C);
+    }
+    s_ModelInfo *info=&b->bone.modelInfo;
+    e->field_14C=palette;
+    ++old_bone_counts[0];
+    actor_lit_meshes(info,ot->org+func_800571D0(info->modelHdr->field_B_1),shift,view,1);
+    return 1;
+}
+
 void func_8005A21C(s_ModelInfo* modelInfo, GsOT_TAG* otTag, bool arg2, MATRIX* mat) // 0x8005A21C
+{
+    actor_lit_meshes(modelInfo,otTag,arg2,mat,0);
+}
+
+static void actor_lit_meshes(s_ModelInfo* modelInfo, GsOT_TAG* otTag, bool arg2, MATRIX* mat, int batch)
+#else
+void func_8005A21C(s_ModelInfo* modelInfo, GsOT_TAG* otTag, bool arg2, MATRIX* mat) // 0x8005A21C
+#endif
 {
     s16               var_v1;
     u32               normalOffset;
@@ -4440,10 +4585,10 @@ void func_8005A21C(s_ModelInfo* modelInfo, GsOT_TAG* otTag, bool arg2, MATRIX* m
     /* Characters are fogged by the SHADER: the prim builder below attaches
      * per-vertex fog bytes (PC_SCREEN_Z_TO_FOG) and the GPU fades these prims
      * toward the fog color exactly like world geometry (whose CPU vertex fog
-     * was moved to the shader wholesale — see VTXCOL_LDDP). Feeding the
+     * was moved to the shader wholesale вЂ” see VTXCOL_LDDP). Feeding the
      * fog-attenuated alpha into the flat character light here as well fogged
-     * characters TWICE — a CPU fade toward the black far color on top of the
-     * shader fade — so characters rendered darker than PSX relative to the
+     * characters TWICE вЂ” a CPU fade toward the black far color on top of the
+     * shader fade вЂ” so characters rendered darker than PSX relative to the
      * world in every foggy scene (the "characters dark vs environment"
      * report; the shader bytes predate the restoration of this CPU fog path,
      * which is how the double-application crept in). Use the no-fog alpha so
@@ -4475,7 +4620,12 @@ void func_8005A21C(s_ModelInfo* modelInfo, GsOT_TAG* otTag, bool arg2, MATRIX* m
             break;
 
         case 1:
-            func_8005A478(scratchData, var_v1);
+#if defined(SH_3DS_GAME) && defined(SH_PLAYTEST)
+            if (batch)
+                old_actor_point_light(scratchData, var_v1);
+            else
+#endif
+                func_8005A478(scratchData, var_v1);
             SetColorMatrix(&g_WorldEnvWork.field_2C);
             gte_lddqa(g_WorldEnvWork.field_4C);
             gte_lddqb_0();
@@ -4497,11 +4647,46 @@ void func_8005A21C(s_ModelInfo* modelInfo, GsOT_TAG* otTag, bool arg2, MATRIX* m
 
     for (curMeshHdr = modelHdr->meshHdrs; curMeshHdr < &modelHdr->meshHdrs[modelHdr->meshCount]; curMeshHdr++)
     {
-        func_8005A900(curMeshHdr, vertOffset, scratchData, mat);
-
-        if (g_WorldEnvWork.field_0 != 0)
+#if defined(SH_3DS_GAME) && defined(SH_PLAYTEST)
+        if (batch)
         {
-            func_8005AA08(curMeshHdr, normalOffset, (s_GteScratchData2*)scratchData);
+            // Like RTPT and NCT the LM arrays are padded to triples. Keep
+            // the scratch offsets: later parts can address earlier vertices.
+            extern void old_actor_project(const DVECTOR*, const short*, DVECTOR*, short*, int);
+            extern int old_actor_normals(const signed char*, int*, int);
+            extern unsigned old_vertices, old_lights;
+            int n=(curMeshHdr->vertexCount+2)/3*3;
+            if (n)
+            {
+                SetRotMatrix(mat);
+                SetTransMatrix(mat);
+                old_actor_project(curMeshHdr->verticesXy,curMeshHdr->verticesZ,
+                                  scratchData->screenXy_0+vertOffset,
+                                  (short*)(scratchData->screenZ_168+vertOffset),n);
+                old_vertices+=n;
+                old_bone_counts[1]+=n;
+            }
+            if (g_WorldEnvWork.field_0 && curMeshHdr->normalCount)
+            {
+                s_GteScratchData2 *sd=(s_GteScratchData2*)scratchData;
+                n=(curMeshHdr->normalCount+2)/3*3;
+                CVECTOR zero={0};
+                gte_ldrgb(&zero);
+                if (old_actor_normals((const signed char*)curMeshHdr->normals,
+                                      (int*)&sd->field_21C[normalOffset],n))
+                {
+                    old_lights+=n;
+                    old_bone_counts[2]+=n;
+                }
+                else func_8005AA08(curMeshHdr,normalOffset,sd);
+            }
+        }
+        else
+#endif
+        {
+            func_8005A900(curMeshHdr, vertOffset, scratchData, mat);
+            if (g_WorldEnvWork.field_0 != 0)
+                func_8005AA08(curMeshHdr, normalOffset, (s_GteScratchData2*)scratchData);
         }
 
         func_8005AC50(curMeshHdr, (s_GteScratchData2*)scratchData, otTag, (s32)(intptr_t)arg2);
@@ -4518,65 +4703,9 @@ void func_8005A42C(s_GteScratchData* scratchData, q19_12 alpha) // 0x8005A42C
     gte_strgb(&scratchData->field_3D8);
 }
 
-void func_8005A478(s_GteScratchData* scratchData, q19_12 alpha) // 0x8005A478
+static void actor_apply_point_light(s_GteScratchData* scratchData, q19_12 alpha)
 {
-    s32 geomOffsetX;
-    s32 geomOffsetY;
-    s32 temp_s0;
-    s32 temp_s1;
-    s32 temp_s2;
-    s32 temp_a0;
-    s16 geomScreen;
-    s32 temp_v1;
-    s32 var_a1;
-    s32 var_a2;
-    s32 var_s0;
-    s32 var_t1;
-    s32 var_v1;
-
-    s32 temp_s0_neg;
-    s32 temp_s1_neg;
-    s32 temp_s2_neg;
-
-    ReadGeomOffset(&geomOffsetX, &geomOffsetY);
-    geomScreen = ReadGeomScreen();
-    SetGeomOffset(-1024, -1024);
-    SetGeomScreen(16);
-
-    temp_s0 = g_WorldEnvWork.field_7C.vx;
-    temp_s1 = g_WorldEnvWork.field_7C.vy;
-    temp_s2 = g_WorldEnvWork.field_7C.vz;
-
-    var_t1 = SquareRoot0(SQUARE(temp_s0) + SQUARE(temp_s1) + SQUARE(temp_s2));
-    if (var_t1 == 0)
-    {
-        var_t1 = 1;
-    }
-
-    temp_s0_neg = -temp_s0;
-    temp_s1_neg = -temp_s1;
-    temp_s2_neg = -temp_s2;
-
-    *(u32*)&scratchData->rotMatrix_3E4[0][0] = *(u32*)&g_WorldEnvWork.field_74;
-    scratchData->rotMatrix_3E4[0][2]         = g_WorldEnvWork.field_74.vz;
-
-    scratchData->rotMatrix_3E4[1][0] = Q12(temp_s0_neg) / var_t1;
-    scratchData->rotMatrix_3E4[1][1] = Q12(temp_s1_neg) / var_t1;
-    scratchData->rotMatrix_3E4[1][2] = Q12(temp_s2_neg) / var_t1;
-
-    scratchData->rotMatrix_3E4[2][0] = temp_s0_neg;
-    scratchData->rotMatrix_3E4[2][1] = temp_s1_neg;
-    scratchData->rotMatrix_3E4[2][2] = temp_s2_neg;
-
-    gte_SetRotMatrix(scratchData->rotMatrix_3E4);
-    gte_SetVector0(&scratchData->rotMatrix_3E4[2][0]);
-    gte_ldtr_0();
-    gte_rtps();
-    gte_stsxy(&scratchData->screenPos_3DC);
-    gte_stdp(&scratchData->depthP_3E0);
-
-    scratchData->screenPos_3DC.vx += 1024;
-    scratchData->screenPos_3DC.vy += 1024;
+    s32 temp_a0, temp_v1, var_a1, var_a2, var_s0, var_v1;
 
     var_s0  = (scratchData->screenPos_3DC.vx * scratchData->screenPos_3DC.vy) + (scratchData->screenPos_3DC.vy * (scratchData->depthP_3E0 >> 4));
     var_s0 >>= 5;
@@ -4628,9 +4757,6 @@ void func_8005A478(s_GteScratchData* scratchData, q19_12 alpha) // 0x8005A478
 
     gte_SetLightSourceZ(temp_a0);
 
-    SetGeomOffset(geomOffsetX, geomOffsetY);
-    SetGeomScreen(geomScreen);
-
     var_a1 = 40;
 
     if ((var_s0 >> 2) <= 40)
@@ -4646,6 +4772,82 @@ void func_8005A478(s_GteScratchData* scratchData, q19_12 alpha) // 0x8005A478
     SetBackColor(Q12_MULT(g_WorldEnvWork.field_24 + ((g_WorldEnvWork.worldTintColor.r * var_a1) >> 7), alpha),
                  Q12_MULT(g_WorldEnvWork.field_25 + ((g_WorldEnvWork.worldTintColor.g * var_a1) >> 7), alpha),
                  Q12_MULT(g_WorldEnvWork.field_26 + ((g_WorldEnvWork.worldTintColor.b * var_a1) >> 7), alpha));
+}
+
+#if defined(SH_3DS_GAME) && defined(SH_PLAYTEST)
+static void old_actor_point_light(s_GteScratchData* scratchData, q19_12 alpha)
+{
+    extern int old_bone_cone(short [3][3], const SVECTOR*, int, DVECTOR*);
+    const SVECTOR *p=&g_WorldEnvWork.field_7C;
+    const SVECTOR *l=&g_WorldEnvWork.field_74;
+    int square=(int)((unsigned)(p->vx*p->vx)+(unsigned)(p->vy*p->vy)+(unsigned)(p->vz*p->vz));
+    int length=SquareRoot0(square);
+    scratchData->rotMatrix_3E4[0][0]=l->vx;
+    scratchData->rotMatrix_3E4[0][1]=l->vy;
+    scratchData->rotMatrix_3E4[0][2]=l->vz;
+    scratchData->depthP_3E0=old_bone_cone(scratchData->rotMatrix_3E4,p,length,&scratchData->screenPos_3DC);
+    actor_apply_point_light(scratchData,alpha);
+}
+#endif
+
+void func_8005A478(s_GteScratchData* scratchData, q19_12 alpha) // 0x8005A478
+{
+    s32 geomOffsetX;
+    s32 geomOffsetY;
+    s32 temp_s0;
+    s32 temp_s1;
+    s32 temp_s2;
+    s16 geomScreen;
+    s32 var_t1;
+
+    s32 temp_s0_neg;
+    s32 temp_s1_neg;
+    s32 temp_s2_neg;
+
+    ReadGeomOffset(&geomOffsetX, &geomOffsetY);
+    geomScreen = ReadGeomScreen();
+    SetGeomOffset(-1024, -1024);
+    SetGeomScreen(16);
+
+    temp_s0 = g_WorldEnvWork.field_7C.vx;
+    temp_s1 = g_WorldEnvWork.field_7C.vy;
+    temp_s2 = g_WorldEnvWork.field_7C.vz;
+
+    var_t1 = SquareRoot0(SQUARE(temp_s0) + SQUARE(temp_s1) + SQUARE(temp_s2));
+    if (var_t1 == 0)
+    {
+        var_t1 = 1;
+    }
+
+    temp_s0_neg = -temp_s0;
+    temp_s1_neg = -temp_s1;
+    temp_s2_neg = -temp_s2;
+
+    *(u32*)&scratchData->rotMatrix_3E4[0][0] = *(u32*)&g_WorldEnvWork.field_74;
+    scratchData->rotMatrix_3E4[0][2]         = g_WorldEnvWork.field_74.vz;
+
+    scratchData->rotMatrix_3E4[1][0] = Q12(temp_s0_neg) / var_t1;
+    scratchData->rotMatrix_3E4[1][1] = Q12(temp_s1_neg) / var_t1;
+    scratchData->rotMatrix_3E4[1][2] = Q12(temp_s2_neg) / var_t1;
+
+    scratchData->rotMatrix_3E4[2][0] = temp_s0_neg;
+    scratchData->rotMatrix_3E4[2][1] = temp_s1_neg;
+    scratchData->rotMatrix_3E4[2][2] = temp_s2_neg;
+
+    gte_SetRotMatrix(scratchData->rotMatrix_3E4);
+    gte_SetVector0(&scratchData->rotMatrix_3E4[2][0]);
+    gte_ldtr_0();
+    gte_rtps();
+    gte_stsxy(&scratchData->screenPos_3DC);
+    gte_stdp(&scratchData->depthP_3E0);
+
+    scratchData->screenPos_3DC.vx += 1024;
+    scratchData->screenPos_3DC.vy += 1024;
+
+    SetGeomOffset(geomOffsetX, geomOffsetY);
+    SetGeomScreen(geomScreen);
+
+    actor_apply_point_light(scratchData, alpha);
 }
 
 void func_8005A838(s_GteScratchData* scratchData, s32 scale) // 0x8005A838
@@ -4683,6 +4885,22 @@ void func_8005A900(s_MeshHeader* meshHdr, s32 offset, s_GteScratchData* scratchD
 
     inXy = meshHdr->verticesXy;
     inZ  = meshHdr->verticesZ;
+
+#ifdef SH_3DS_GAME
+    extern int old_geometry;
+    extern unsigned old_vertices;
+    extern void old_actor_project(const DVECTOR*, const short*, DVECTOR*, short*, int);
+    if (old_geometry && meshHdr->vertexCount > 3)
+    {
+        int n = (meshHdr->vertexCount - 1) / 3 * 3;
+        old_actor_project(inXy, (const short*)inZ, outXy, (short*)outZ, n);
+        old_vertices += n;
+        inXy += n;
+        inZ += n;
+        outXy += n;
+        outZ += n;
+    }
+#endif
 
     while (outXy < &scratchData->screenXy_0[meshHdr->vertexCount + offset])
     {
@@ -4731,6 +4949,19 @@ u8 func_8005AA08(s_MeshHeader* meshHdr, s32 arg1, s_GteScratchData2* scratchData
     gte_ldrgb(&sp0);
 
     var_a3 = meshHdr->normals;
+#ifdef SH_3DS_GAME
+    extern int old_light;
+    extern unsigned old_lights;
+    extern int old_actor_normals(const signed char*, int*, int);
+    if (old_light && meshHdr->normalCount > 3)
+    {
+        int n = (meshHdr->normalCount - 1) / 3 * 3;
+        n = old_actor_normals((const signed char*)var_a3, (int*)&scratchData->field_21C[arg1], n);
+        old_lights += n;
+        arg1 += n;
+        var_a3 += n;
+    }
+#endif
     *(u32*)&scratchData->u.normal.field_3DC = *(u32*)&var_a3[0];
     scratchData->u.normal.field_3E0[0].vx = scratchData->u.normal.field_3DC.nx << 5;
     scratchData->u.normal.field_3E0[0].vy = scratchData->u.normal.field_3DC.ny << 5;
@@ -4779,6 +5010,10 @@ u8 func_8005AA08(s_MeshHeader* meshHdr, s32 arg1, s_GteScratchData2* scratchData
     gte_strgb3(&var_t0->vx, &var_t0->vy, &var_t0->vz); // Store result from final `gte_nct`.
 }
 
+#ifdef SH_3DS_GAME
+#include "old_actor_clip.h"
+#endif
+
 void func_8005AC50(s_MeshHeader* meshHdr, s_GteScratchData2* scratchData, GsOT_TAG* ot, bool arg3) // 0x8005AC50
 {
     typedef union
@@ -4813,6 +5048,12 @@ void func_8005AC50(s_MeshHeader* meshHdr, s_GteScratchData2* scratchData, GsOT_T
     s_Primitive* prim;
     u16*         var_t5;
     u_poly       poly;
+
+#ifdef SH_3DS_GAME
+    extern int old_geometry;
+    const int batchClip = old_geometry && meshHdr->primitiveCount > 1;
+    OldActorClip lastClip = {0};
+#endif
 
     var_a3              = g_WorldEnvWork.field_0;
     scratchData->u.s_1.field_8 = g_WorldEnvWork.field_14C << 16;
@@ -4877,36 +5118,46 @@ void func_8005AC50(s_MeshHeader* meshHdr, s_GteScratchData2* scratchData, GsOT_T
             /* The average may now exceed the far distance; keep the OT bucket in range. */
             SH_CLAMP_OT_DEPTH(temp_t4, arg3);
 
-            gte_NormalClip(*(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_0],
-                           *(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_1],
-                           *(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_2],
-                           &r4);
-
-            /* PC: re-enabled — this backface cull was bypassed during the port,
-             * which let lit/transparent cutscene characters draw their back-face
-             * polys (face visible through the back of the head). The identical
-             * cull in the non-lit Gfx_MeshDraw path works correctly on PC, so
-             * the GTE NormalClip sign is right here too. */
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
-            /* Backface decision on the PGXP-precise projection, not the rounded
-             * 16-bit coords, so distant near-edge-on faces don't flip sign and
-             * vanish (the "model sheds chunks far away" holes). Integer fallback. */
+#ifdef SH_3DS_GAME
+            if (batchClip)
             {
-                extern int PsyX_PGXP_TriBackface(const void*, const void*, const void*, int);
-                if (PsyX_PGXP_TriBackface(&scratchData->screenXy_0[scratchData->u.s_1.field_0],
-                                          &scratchData->screenXy_0[scratchData->u.s_1.field_1],
-                                          &scratchData->screenXy_0[scratchData->u.s_1.field_2], r4))
+                if (!old_actor_front(scratchData->screenXy_0, prim->field_C, &lastClip))
+                    continue;
+            }
+            else
+#endif
+            {
+                gte_NormalClip(*(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_0],
+                               *(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_1],
+                               *(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_2],
+                               &r4);
+
+                /* PC: re-enabled вЂ” this backface cull was bypassed during the port,
+                 * which let lit/transparent cutscene characters draw their back-face
+                 * polys (face visible through the back of the head). The identical
+                 * cull in the non-lit Gfx_MeshDraw path works correctly on PC, so
+                 * the GTE NormalClip sign is right here too. */
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+                /* Backface decision on the PGXP-precise projection, not the rounded
+                 * 16-bit coords, so distant near-edge-on faces don't flip sign and
+                 * vanish (the "model sheds chunks far away" holes). Integer fallback. */
                 {
-                    _dbgPrimBackfaceFail++;
+                    extern int PsyX_PGXP_TriBackface(const void*, const void*, const void*, int);
+                    if (PsyX_PGXP_TriBackface(&scratchData->screenXy_0[scratchData->u.s_1.field_0],
+                                              &scratchData->screenXy_0[scratchData->u.s_1.field_1],
+                                              &scratchData->screenXy_0[scratchData->u.s_1.field_2], r4))
+                    {
+                        _dbgPrimBackfaceFail++;
+                        continue;
+                    }
+                }
+#else
+                if (r4 <= 0)
+                {
                     continue;
                 }
-            }
-#else
-            if (r4 <= 0)
-            {
-                continue;
-            }
 #endif
+            }
 
             *(s32*)&poly.gt3->x0 = *(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_0];
             *(s32*)&poly.gt3->x1 = *(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_1];
@@ -4989,43 +5240,53 @@ void func_8005AC50(s_MeshHeader* meshHdr, s_GteScratchData2* scratchData, GsOT_T
             /* The average may now exceed the far distance; keep the OT bucket in range. */
             SH_CLAMP_OT_DEPTH(temp_t4, arg3);
 
-            gte_ldsxy3(*(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_0],
-                       *(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_1],
-                       *(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_2]);
-            gte_nclip();
-            gte_stopz(&sp4);
-
-            /* PC: re-enabled backface cull (see GT3 path above). */
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
-            /* Precise backface cull on both triangles of the quad (see GT3). */
+#ifdef SH_3DS_GAME
+            if (batchClip)
             {
-                s32 _sp4b = 0;
-                extern int PsyX_PGXP_QuadBackface(const void*, const void*, const void*, const void*, int, int);
-                gte_ldsxy0(*(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_3]);
-                gte_nclip();
-                gte_stopz(&_sp4b);
-                if (PsyX_PGXP_QuadBackface(&scratchData->screenXy_0[scratchData->u.s_1.field_0],
-                                           &scratchData->screenXy_0[scratchData->u.s_1.field_1],
-                                           &scratchData->screenXy_0[scratchData->u.s_1.field_2],
-                                           &scratchData->screenXy_0[scratchData->u.s_1.field_3], sp4, _sp4b))
-                {
-                    _dbgPrimBackfaceFail++;
+                if (!old_actor_front(scratchData->screenXy_0, prim->field_C, &lastClip))
                     continue;
-                }
             }
-#else
-            if (sp4 <= 0)
+            else
+#endif
             {
-                gte_ldsxy0(*(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_3]);
+                gte_ldsxy3(*(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_0],
+                           *(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_1],
+                           *(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_2]);
                 gte_nclip();
                 gte_stopz(&sp4);
 
-                if (sp4 >= 0)
+                /* PC: re-enabled backface cull (see GT3 path above). */
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+                /* Precise backface cull on both triangles of the quad (see GT3). */
                 {
-                    continue;
+                    s32 _sp4b = 0;
+                    extern int PsyX_PGXP_QuadBackface(const void*, const void*, const void*, const void*, int, int);
+                    gte_ldsxy0(*(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_3]);
+                    gte_nclip();
+                    gte_stopz(&_sp4b);
+                    if (PsyX_PGXP_QuadBackface(&scratchData->screenXy_0[scratchData->u.s_1.field_0],
+                                               &scratchData->screenXy_0[scratchData->u.s_1.field_1],
+                                               &scratchData->screenXy_0[scratchData->u.s_1.field_2],
+                                               &scratchData->screenXy_0[scratchData->u.s_1.field_3], sp4, _sp4b))
+                    {
+                        _dbgPrimBackfaceFail++;
+                        continue;
+                    }
                 }
-            }
+#else
+                if (sp4 <= 0)
+                {
+                    gte_ldsxy0(*(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_3]);
+                    gte_nclip();
+                    gte_stopz(&sp4);
+
+                    if (sp4 >= 0)
+                    {
+                        continue;
+                    }
+                }
 #endif
+            }
 
             *(s32*)&poly.gt4->x0 = *(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_0];
             *(s32*)&poly.gt4->x1 = *(s32*)&scratchData->screenXy_0[scratchData->u.s_1.field_1];
@@ -5097,7 +5358,7 @@ void func_8005AC50(s_MeshHeader* meshHdr, s_GteScratchData2* scratchData, GsOT_T
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     /* [CHARAPRIM]: what became of this part's prims. The three rejects are the
      * only ways a submitted prim disappears here, so a part that is present but
-     * unseen has to show up as one of them — or as pass>0, which moves the
+     * unseen has to show up as one of them вЂ” or as pass>0, which moves the
      * question downstream to the OT/rasteriser. The first prim's projected
      * corners come along because a collapsed or off-screen transform is the
      * other way a part vanishes, and it is invisible to the counters. */
@@ -5134,6 +5395,9 @@ void func_8005AC50(s_MeshHeader* meshHdr, s_GteScratchData2* scratchData, GsOT_T
     }
 #endif
 
+#ifdef SH_3DS_GAME
+    old_actor_finish(scratchData->screenXy_0, &lastClip);
+#endif
     GsOUT_PACKET_P = poly.packet;
 }
 
@@ -5157,9 +5421,9 @@ void Texture_Init(s_Texture* tex, char* texName, u8 tPage0, u8 tPage1, s32 u, s3
 }
 
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
-/* TIMs whose VRAM CLUT map code manipulates directly — StoreImage of the
+/* TIMs whose VRAM CLUT map code manipulates directly вЂ” StoreImage of the
  * palette row, derived palette rows (getClut(x, y+1/+13/+14/+15)), blend-
- * variant tpages — must keep a REAL pool page: a virtual GL slot has no VRAM
+ * variant tpages вЂ” must keep a REAL pool page: a virtual GL slot has no VRAM
  * CLUT to read and its synthetic clutY makes every derived row a bogus slot
  * key. Only known case: map4_s03's Twinfeeler palette animation
  * (func_800D078C via Texture_InfoGet). */
@@ -5272,7 +5536,7 @@ s_Texture* Texture_Get(s_Material* mat, s_ActiveChunkTextures* activeTexs, void*
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         /* Every slot pinned (refCount > 0). Under resident_textures this
          * means the expanded pool is undersized for this map's distinct TIM
-         * count — the material stays untextured and its chunk is never drawn.
+         * count вЂ” the material stays untextured and its chunk is never drawn.
          * Loud so sizing problems name themselves. */
         if (g_PcConfig.residentTextures)
         {
@@ -5303,13 +5567,13 @@ s_Texture* Texture_Get(s_Material* mat, s_ActiveChunkTextures* activeTexs, void*
 
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         /* Retail PSX enqueued fileId = -1 here anyway: info became
-         * &g_FileTable[-1] and the CD read garbage — tolerated on PSX, but
+         * &g_FileTable[-1] and the CD read garbage вЂ” tolerated on PSX, but
          * on 64-bit the (u32)-1 index makes a non-canonical pointer and the
          * queue tick faults (the sewer/save-load crash family). Keep the
          * PSX control flow (texture slot claimed, no retry loop) but skip
          * the bogus read; the slot keeps its previous VRAM content exactly
          * like PSX's garbage read effectively did. */
-        SH_DBG("[FSQ] chunk TIM '%.11s' not in file table — skipping read (Texture_Get)", filename);
+        SH_DBG("[FSQ] chunk TIM '%.11s' not in file table вЂ” skipping read (Texture_Get)", filename);
 
         /* "Previous VRAM content" only exists on a PHYSICAL slot; a virtual
          * slot with no read never registers a GL texture and its bit-15 clut
@@ -5376,7 +5640,13 @@ void Texture_RefClear(s_Texture* tex) // 0x8005B3A4
 
 void Material_TimFileNameGet(char* filename, s_Material* mat) // 0x8005B3BC
 {
+#ifdef SH_3DS_GAME
+    /* Fixed-width material key. An eight-byte name plus ".TIM" needs
+     * thirteen bytes with the temporary NUL. The destination holds 12. */
+    char sp10[13];
+#else
     char sp10[12];
+#endif
 
     // Some inline `memcpy`/`bcopy`/`strncpy`? those use `lwl`/`lwr`/`swl`/`swr` instead though
     // Example: casting `filename`/`arg1` to `u32*` and using `memcpy` does generate `lw`/`sw`,
@@ -5385,7 +5655,11 @@ void Material_TimFileNameGet(char* filename, s_Material* mat) // 0x8005B3BC
     *(u32*)&sp10[4] = *(u32*)&mat->name.str[4];
     *(u32*)&sp10[8] = 0;
 
+#ifdef SH_3DS_GAME
+    strcat(sp10, ".TIM");
+#else
     strcat(sp10, D_80028544); // Copies `TIM` to end of `sp10` string.
+#endif
 
     *(u32*)&filename[0] = *(u32*)&sp10[0];
     *(u32*)&filename[4] = *(u32*)&sp10[4];
@@ -5523,7 +5797,7 @@ void Gfx_BillboardDraw(s32 arg0, q19_12 posX, q19_12 posY, q19_12 posZ, GsOT* ot
     else
     {
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
-        /* PC: skip group-level fog dimming here — per-billboard fog is
+        /* PC: skip group-level fog dimming here вЂ” per-billboard fog is
          * applied separately after vertex colors are set. This avoids
          * double-darkening (var_s1 + dp both reducing toward 0). */
         var_s1 = Q12(1.0f);
@@ -5651,6 +5925,9 @@ void Gfx_BillboardDraw(s32 arg0, q19_12 posX, q19_12 posY, q19_12 posZ, GsOT* ot
     {
         temp_v0_2 = RotTransPers((SVECTOR*)&curPtr->position.vx, (int *)(&field_1C), (long int *)(&field_24), (long int *)(&field_24));
         temp_a0   = temp_v0_2 << 2;
+#ifdef SH_3DS_PORT
+        unsigned billboard_z=temp_a0;
+#endif
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         pcBillboardSz = temp_a0;
 #endif
@@ -5658,7 +5935,7 @@ void Gfx_BillboardDraw(s32 arg0, q19_12 posX, q19_12 posY, q19_12 posZ, GsOT* ot
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         /* Whole-town far billboards: beyond ~256u the GTE SZ3 register pegs at
          * 0xFFFF, so the size divisor below freezes at the 256u scale while the
-         * re-projected center is correct — trees/grass rendered huge all over
+         * re-projected center is correct вЂ” trees/grass rendered huge all over
          * the street. Substitute the TRUE unclamped depth (exported by the GTE
          * far path) so distant sprites shrink correctly instead. */
         if (temp_a0 >= 0xFFFC && Pc_WholeMapDrawActive())
@@ -5724,7 +6001,7 @@ void Gfx_BillboardDraw(s32 arg0, q19_12 posX, q19_12 posY, q19_12 posZ, GsOT* ot
                 poly_gt4->pad2 = poly_gt4->p1; /* v0 fog (uniform billboard) */
 
                 /* PGXP: billboard corners are built in screen space from the one
-                 * projected centre (field_1C) — the 4th vertex IS that centre, so
+                 * projected centre (field_1C) вЂ” the 4th vertex IS that centre, so
                  * with PGXP it alone matches the ring (centre W) while the other
                  * corners go affine, warping the quad ("tree-foliage spikes").
                  * Billboards are camera-facing flat quads, so affine is correct. */
@@ -5767,14 +6044,26 @@ void Gfx_BillboardDraw(s32 arg0, q19_12 posX, q19_12 posY, q19_12 posZ, GsOT* ot
                 setSemiTrans(poly_g4, 1);
 
                 addPrim(&ot_arg4->org[temp_v0_2 >> arg5], packet);
+
+#ifdef SH_3DS_PORT
+                stereo_sprite(poly_g4,billboard_z);
+#endif
                 addPrim(&ot_arg4->org[temp_v0_2 >> arg5], poly_g4);
                 addPrim(&ot_arg4->org[temp_v0_2 >> arg5], packet2);
+
+#ifdef SH_3DS_PORT
+                stereo_sprite(poly_gt4,billboard_z);
+#endif
                 addPrim(&ot_arg4->org[temp_v0_2 >> arg5], poly_gt4);
                 poly_g4++;
                 poly_gt4 = (POLY_GT4 *)(poly_g4);
             }
             else
             {
+
+#ifdef SH_3DS_PORT
+                stereo_sprite(poly_gt4,billboard_z);
+#endif
                 addPrim(&ot_arg4->org[temp_v0_2 >> arg5], poly_gt4);
                 poly_gt4++;
             }

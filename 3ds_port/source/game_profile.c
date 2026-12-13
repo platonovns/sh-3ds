@@ -31,6 +31,50 @@ static unsigned stride=16,frame_id,have_start;
 typedef struct { unsigned used,map,room,cutscene,enemies,frames;Work sum;uint64_t wall,work; } Scene;
 static Scene scenes[16];
 static unsigned scene_map,scene_room,scene_cutscene,scene_enemies;
+#if defined(SH_PLAYTEST) && defined(SH_3DS_GAME)
+static unsigned extra_ticks[AB_TIMERS],raw_ticks;
+// Timers complete in nesting order on the main thread. Collapse contained
+// intervals for the residual, without counting audio worker time twice.
+static struct { uint64_t start,end; } spans[256];
+static unsigned used_spans,overflow;
+void ab_interval(unsigned category,uint64_t start)
+{
+    uint64_t end=game_prof_clock();
+    if(category==GP_IO) {
+        __atomic_fetch_add(&raw_ticks,(unsigned)(end-start),__ATOMIC_RELAXED);
+        return;
+    }
+    // GP_COUNT represents an outer texture/lower-screen interval only.
+    if(category<GP_COUNT)game_prof_add(category,end-start);
+    if(category!=GP_UPDATE && category!=GP_PRIMITIVE &&
+       category!=GP_SUBMIT && category!=GP_RESOURCE && category!=GP_PAUSE &&
+       category!=GP_VBLANK && category!=GP_PRESENT && category!=GP_COUNT &&
+       category!=GP_SYNC)return;
+    while(used_spans && spans[used_spans-1].start>=start)--used_spans;
+    if(used_spans==256){overflow=1;return;}
+    spans[used_spans].start=start;
+    spans[used_spans++].end=end;
+}
+void ab_add(unsigned index,uint64_t start)
+{
+    if(start && index<AB_TIMERS)extra_ticks[index]+=game_prof_clock()-start;
+}
+void ab_drain(unsigned *ticks,unsigned *extra,unsigned *scene)
+{
+    for(unsigned i=0;i<GP_COUNT;i++)ticks[i]=(unsigned)current.ticks[i];
+    for(unsigned i=GP_AUDIO_LOCK;i<GP_COUNT;i++)
+        ticks[i]+=__atomic_exchange_n(&audio_ticks[i-GP_AUDIO_LOCK],0,__ATOMIC_RELAXED);
+    ticks[GP_IO]=__atomic_exchange_n(&raw_ticks,0,__ATOMIC_RELAXED);
+    memcpy(extra,extra_ticks,sizeof(extra_ticks));
+    extra[AB_TIMERS]=0;
+    for(unsigned i=0;i<used_spans;i++)
+        extra[AB_TIMERS]+=(unsigned)(spans[i].end-spans[i].start);
+    extra[AB_TIMERS+1]=overflow;
+    used_spans=overflow=0;
+    scene[0]=scene_map;scene[1]=scene_room;scene[2]=scene_cutscene;scene[3]=scene_enemies;
+    memset(extra_ticks,0,sizeof(extra_ticks));memset(&current,0,sizeof(current));
+}
+#endif
 #if defined(SH_CPU_AUDIT_RECORDER)
 static Window sample;
 static unsigned sample_active;

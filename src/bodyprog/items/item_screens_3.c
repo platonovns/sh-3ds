@@ -1,5 +1,12 @@
 #include "game.h"
 
+#ifdef SH_3DS_GAME
+#include "inventory_clock.h"
+#define INVENTORY_STEPS game3ds_inventory_steps
+#else
+#define INVENTORY_STEPS 1
+#endif
+
 #include "bodyprog/bodyprog.h"
 #include "bodyprog/gfx/map_effects.h"
 #include "bodyprog/item_screens.h"
@@ -2248,7 +2255,7 @@ void Gfx_Inventory_ItemDescriptionDraw(s32* selectedItemId) // 0x8005192C
     switch (g_SysWork.sysStateSteps[1])
     {
         case 0:
-            g_Inventory_ItemNameTimer++;
+            g_Inventory_ItemNameTimer += INVENTORY_STEPS;
             Gfx_StringSetPosition(68, 200);
             if (Gfx_StringDraw(s_ItemName(g_SavegamePtr->items[idx].id_0), g_Inventory_ItemNameTimer) == true)
             {
@@ -2258,7 +2265,7 @@ void Gfx_Inventory_ItemDescriptionDraw(s32* selectedItemId) // 0x8005192C
             break;
 
         case 1:
-            g_Inventory_DescriptionRollTimer += 2;
+            g_Inventory_DescriptionRollTimer += 2 * INVENTORY_STEPS;
             Gfx_StringSetPosition(68, 200);
             Gfx_StringDraw(s_ItemName(g_SavegamePtr->items[idx].id_0), 100);
 
@@ -2562,7 +2569,11 @@ void Inventory_PlayerItemScroll(u32* selectedItemId) // 0x800523D8
             }
             else
             {
+#ifdef SH_3DS_GAME
+                g_Inventory_ScrollTransitionTimer = inventory_scroll(g_Inventory_ScrollTransitionTimer, INVENTORY_STEPS);
+#else
                 g_Inventory_ScrollTransitionTimer++;
+#endif
 
                 if ((g_SysWork.invItemSelectedIdx == (g_Inventory_SelectedItemIdx + 1)) ||
                     ((g_Inventory_SelectedItemIdx - g_SysWork.invItemSelectedIdx) == (g_SavegamePtr->inventorySlotCount - 1)))
@@ -3211,11 +3222,11 @@ void Inventory_PlayerItemScroll(u32* selectedItemId) // 0x800523D8
     {
         if (D_800C3E18[i] == g_SysWork.invItemSelectedIdx)
         {
-            g_Items_Transforms[i].rotate.vy -= 0x10;
+            g_Items_Transforms[i].rotate.vy -= 0x10 * INVENTORY_STEPS;
         }
     }
 
-    g_Items_Transforms[7].rotate.vy += 0x20;
+    g_Items_Transforms[7].rotate.vy += 0x20 * INVENTORY_STEPS;
 }
 
 void func_800539A4(s32 scrollDirection, s32 arg1) // 0x800539A4

@@ -1,10 +1,13 @@
 #include "render_3ds.h"
 #include "texture_layout.h"
+#include "stereo_panel.h"
 #include "psx_readback_region.h"
+#include "old_feedback.h"
 #include "game_profile.h"
 #include "psx_batch.h"
 #ifdef SH_3DS_GAME
 #include "game_texture_decode.h"
+#include "game_feedback.h"
 #define PROFILE_START(name) uint64_t name=game_prof_begin()
 #define PROFILE_END(category,name) game_prof_end(category,name)
 #define PROFILE_COUNT(counter,value) game_prof_count(counter,value)
@@ -101,7 +104,14 @@ static C3D_Tex vram_color;
 static unsigned vram_width, vram_height;
 static bool vram_selected;
 static bool ambient_enabled;
-void render3ds_ambient_enable(bool enabled) {ambient_enabled=enabled;}
+static C3D_RenderTarget *right_target;
+static bool stereo_pair,stereo_saved_pair;
+static int eye_row;
+#ifdef SH_3DS_GAME
+#include "stereo_render.inc"
+#endif
+static bool title_panel;
+void render3ds_ambient_enable(bool enabled,bool title) {ambient_enabled=enabled;title_panel=title;}
 #ifdef SH_3DS_GAME
 static char counter_text[40],counter_cached[40];
 static unsigned counter_style,counter_cached_style=~0u,counter_count;
@@ -191,8 +201,20 @@ const Render3dsStats *render3ds_stats(void)
 }
 
 static bool native_begin;
+#ifdef SH_3DS_GAME
+// Track submitted work, including clears/presentation without geometry.
+// Synchronous GX transfers do not extend the lifetime of a draw queue.
+static bool queue_outstanding=true;
+static unsigned queue_fences,queue_avoided,queue_parts;
+#endif
 static void wait_idle(void)
 {
+#ifdef SH_3DS_GAME
+    if(old_room_feedback && !queue_outstanding && !renderer.in_frame) {
+        ++queue_avoided;
+        return;
+    }
+#endif
     uint64_t start=svcGetSystemTick();
     /* FrameBegin waits for command lists AND display transfers. No resource may
      * be freed while the asynchronous FrameEnd queue still references it. */
@@ -202,11 +224,19 @@ static void wait_idle(void)
             renderer.pending_draw=false;
         }
         C3D_FrameEnd(GX_CMDLIST_FLUSH);
+#ifdef SH_3DS_GAME
+        queue_outstanding=false;
+        ++queue_fences;
+#endif
     }
     renderer.stats.idle_calls++;
     renderer.stats.idle_ticks+=svcGetSystemTick()-start;
 #ifdef SH_3DS_GAME
+#if defined(SH_PLAYTEST) && defined(SH_3DS_GAME)
+    if(game_prof_enabled)ab_interval(GP_SYNC,start);
+#else
     if(game_prof_enabled)game_prof_add(GP_SYNC,svcGetSystemTick()-start);
+#endif
 #endif
 }
 
@@ -217,6 +247,13 @@ void render3ds_shutdown(void)
     if (renderer.in_frame)
         render3ds_end_frame();
 #ifdef SH_3DS_GAME
+    if(eye_shader) {
+        wait_idle();
+        render3ds_stereo_off();
+        if(right_target){C3D_RenderTargetDelete(right_target);right_target=NULL;}
+        shaderProgramFree(&eye_program);
+        DVLB_Free(eye_shader);eye_shader=NULL;
+    }
     if(counter_vertices) {wait_idle();linearFree(counter_vertices);counter_vertices=NULL;counter_count=0;counter_cached_style=~0u;}
 #endif
     if(renderer.native_target) {
@@ -228,6 +265,7 @@ void render3ds_shutdown(void)
     if(vram_target) {C3D_RenderTargetDelete(vram_target);vram_target=NULL;C3D_TexDelete(&vram_color);}
     vram_selected=false;vram_width=vram_height=0;
     if(renderer.present_vertices) {linearFree(renderer.present_vertices);renderer.present_vertices=NULL;}
+    old_feedback_flush();
     if(renderer.readback_color) {linearFree(renderer.readback_color);renderer.readback_color=NULL;}
     if(renderer.readback_mask) {linearFree(renderer.readback_mask);renderer.readback_mask=NULL;}
     if (renderer.target) {
@@ -293,12 +331,26 @@ bool render3ds_init(void)
     renderer.stats.shader_ok = true;
 
     renderer.stats.error = "Vertex buffer failed";
-    renderer.vertices = linearAlloc(VERTEX_CAPACITY * sizeof(Render3dsVertex));
+    unsigned allocation = VERTEX_CAPACITY * sizeof(Render3dsVertex);
+#ifdef SH_3DS_GAME
+    // Keep a depth-only clear quad after the streaming range. The lower
+    // screen can batch by OT rank even when no world mesh is resident.
+    static const Render3dsVertex quad[]={
+        {0,0,0,0,0,0,0,0,1},{400,0,0,0,0,0,0,0,1},{0,240,0,0,0,0,0,0,1},
+        {400,0,0,0,0,0,0,0,1},{400,240,0,0,0,0,0,0,1},{0,240,0,0,0,0,0,0,1}
+    };
+    allocation += sizeof(quad);
+#endif
+    renderer.vertices = linearAlloc(allocation);
     if (!renderer.vertices)
         goto fail;
     renderer.stats.buffer_ok = true;
     renderer.stats.vertex_capacity = VERTEX_CAPACITY;
-    renderer.stats.vertex_buffer_bytes = VERTEX_CAPACITY * sizeof(Render3dsVertex);
+    renderer.stats.vertex_buffer_bytes = allocation;
+#ifdef SH_3DS_GAME
+    memcpy(renderer.vertices + VERTEX_CAPACITY, quad, sizeof(quad));
+    GSPGPU_FlushDataCache(renderer.vertices + VERTEX_CAPACITY, sizeof(quad));
+#endif
 
     C3D_AttrInfo *attributes = C3D_GetAttrInfo();
     AttrInfo_Init(attributes);
@@ -335,6 +387,11 @@ bool render3ds_begin_frame(void)
     if (!renderer.stats.ready || renderer.in_frame || !C3D_FrameBegin(flags))
         return false;
     renderer.stats.begin_wait_ms=(svcGetSystemTick()-start)/CPU_TICKS_PER_MSEC;
+#if defined(SH_PLAYTEST) && defined(SH_3DS_GAME)
+    extern void ab_gpu_sample(float,float,bool);
+    if(game_prof_enabled)ab_gpu_sample(renderer.stats.begin_wait_ms,
+        renderer.pending_draw?C3D_GetDrawingTime():0,renderer.pending_draw);
+#endif
     /* The preceding queue is complete here; timings refer to that queue. */
     if (renderer.pending_draw) {
         renderer.stats.gpu_queue_ms = C3D_GetDrawingTime();
@@ -398,6 +455,7 @@ bool render3ds_read_psx(unsigned x,unsigned y,unsigned width,unsigned height,uin
 {return render3ds_resolve_psx(x,y,width,height,width,height,out,stride);}
 static bool readback_surface(void)
 {
+    old_feedback_flush();
     unsigned bytes=renderer.native_color.size;
     if(renderer.stats.readback_bytes!=bytes*2) {
         if(renderer.readback_color)linearFree(renderer.readback_color);
@@ -433,6 +491,10 @@ static bool readback_surface(void)
     renderer.readback_generation=renderer.stats.frames;renderer.readback_valid=true;
     renderer.stats.readback_copies++;return true;
 }
+#include "old_feedback_pages.inc"
+unsigned old_fast_resolve,old_native_pixels;
+OldResolveStats old_rb;
+unsigned old_scaled,old_check;
 bool render3ds_resolve_psx(unsigned x,unsigned y,unsigned width,unsigned height,unsigned out_width,unsigned out_height,uint16_t *out,unsigned stride)
 {
     PsxResolveRegion r={x,y,width,height,out_width,out_height,0,0,out_width,out_height};
@@ -446,13 +508,45 @@ bool render3ds_resolve_psx(unsigned x,unsigned y,unsigned width,unsigned height,
     extern uint64_t game_cpu_audit_begin(unsigned thread) __attribute__((weak));
     extern void game_cpu_audit_end(unsigned scope,uint64_t start) __attribute__((weak));
     uint64_t audit=game_cpu_audit_begin?game_cpu_audit_begin(GCPU_MAIN):0;
-    psx_resolve_region(renderer.readback_color,renderer.readback_mask,renderer.native_color.width,&r,out,stride);
+#if defined(SH_PLAYTEST) && defined(SH_3DS_GAME)
+    uint64_t ab_resolve=game_prof_begin();
+#endif
+    const uint32_t *color=renderer.readback_color,*mask=renderer.readback_mask;
+    unsigned pitch=renderer.native_color.width,pixels=out_width*out_height;
+    if(!old_rb.calls || pixels>old_rb.dst_w*old_rb.dst_h) {
+        old_rb.src_w=width;old_rb.src_h=height;old_rb.dst_w=out_width;old_rb.dst_h=out_height;
+    }
+    if(out_width==320 && out_height==224)++old_full_count;
+    ++old_rb.calls;
+    old_rb.pixels+=pixels;
+    int fast=old_scaled && !old_rb.failed && psx_resolve_wide(color,mask,pitch,&r,out,stride);
+    if(fast && old_check) {
+        old_check=0;
+        old_rb.checked+=pixels;
+        if(!psx_check_wide(color,mask,pitch,r,out,stride)) {
+            old_rb.failed=1;
+            fast=0; // rewrite this page before any consumer sees it
+        }
+    }
+    if(fast)old_rb.fast+=pixels;
+    else if(old_fast_resolve && psx_resolve_native(color,mask,pitch,&r,out,stride))
+        old_native_pixels+=pixels;
+    else psx_resolve_region(color,mask,pitch,&r,out,stride);
+#if defined(SH_PLAYTEST) && defined(SH_3DS_GAME)
+    ab_add(AB_FEEDBACK,ab_resolve);
+#endif
     if(game_cpu_audit_end)game_cpu_audit_end(GCPU_RESOLVE,audit);
     return true;
 }
+#ifdef SH_3DS_GAME
+static void pv_prepare(void);
+#endif
 bool render3ds_begin_psx_frame(unsigned width,unsigned height)
 {
     if(!width || !height || width>1024 || height>512 || renderer.in_frame)return false;
+#ifdef SH_3DS_GAME
+    if(!vram_selected)pv_prepare();
+#endif
     bool preserve=renderer.continue_native && renderer.native_target && renderer.native_width==width && renderer.native_height==height;
     renderer.continue_native=false;
     unsigned physical_width=width>512?1024:512;
@@ -465,7 +559,7 @@ bool render3ds_begin_psx_frame(unsigned width,unsigned height)
         C3D_TexSetWrap(&renderer.native_color,GPU_CLAMP_TO_EDGE,GPU_CLAMP_TO_EDGE);
         renderer.native_target=C3D_RenderTargetCreateFromTex(&renderer.native_color,GPU_TEXFACE_2D,0,GPU_RB_DEPTH24_STENCIL8);
         if(!renderer.native_target){C3D_TexDelete(&renderer.native_color);return false;}
-        if(!renderer.present_vertices)renderer.present_vertices=linearAlloc(270*sizeof(Render3dsVertex));
+        if(!renderer.present_vertices)renderer.present_vertices=linearAlloc(276*sizeof(Render3dsVertex));
         if(!renderer.present_vertices){C3D_RenderTargetDelete(renderer.native_target);renderer.native_target=NULL;C3D_TexDelete(&renderer.native_color);return false;}
     }
     if(!renderer.ambient_target && C3D_TexInitVRAM(&renderer.ambient_color,8,8,GPU_RGBA8)) {
@@ -483,6 +577,7 @@ bool render3ds_begin_psx_frame(unsigned width,unsigned height)
     native_begin=true;
     bool begun=render3ds_begin_frame();native_begin=false;
     if(!begun)return false;
+    eye_row=0;
     renderer.native_frame=true;renderer.native_width=width;renderer.native_height=height;
     if(!preserve)C3D_RenderTargetClear(renderer.native_target,C3D_CLEAR_ALL,0x000000FF,0);
     C3D_FrameDrawOn(renderer.native_target);
@@ -501,6 +596,10 @@ bool render3ds_set_scissor(int left, int top, int right, int bottom)
     int max_x=renderer.native_frame?renderer.native_color.width:400,max_y=renderer.native_frame?512:240;
     if (right > max_x) right = max_x;
     if (bottom > max_y) bottom = max_y;
+    if(stereo_pair && renderer.native_frame && !vram_selected) {
+        if(bottom>240)bottom=240;
+        top+=eye_row;bottom+=eye_row;
+    }
     renderer.empty_clip = left >= right || top >= bottom;
     if (!renderer.empty_clip) {
         if(renderer.scissor_valid && renderer.scissor[0]==left && renderer.scissor[1]==top &&
@@ -531,6 +630,8 @@ bool render3ds_select_vram_surface(bool select)
     vram_target=target;vram_color=color;vram_width=width;vram_height=height;
     renderer.readback_valid=false;
     renderer.continue_native=false;
+    if(select){stereo_saved_pair=stereo_pair;stereo_pair=false;}
+    else stereo_pair=stereo_saved_pair;
     vram_selected=select;
     return true;
 }
@@ -545,10 +646,20 @@ static void psx_blend(unsigned mode)
         GPU_ONE,GPU_ZERO);
     renderer.blend_state=mode;
 }
+#ifdef SH_3DS_GAME
+#include "room_render.inc"
+#else
+enum { room_drawing=0,room_start=0 };
+#endif
 static void draw_arrays(unsigned first,unsigned count)
 {
     PROFILE_COUNT(GC_DRAWS,1);
-    C3D_DrawArrays(GPU_TRIANGLES,first,count); renderer.stats.draw_calls++;
+#ifdef SH_3DS_GAME
+    if(room_drawing)C3D_DrawElements(GPU_TRIANGLES,count,C3D_UNSIGNED_SHORT,room_indices_gpu+first);
+    else
+#endif
+        C3D_DrawArrays(GPU_TRIANGLES,first,count);
+    renderer.stats.draw_calls++;
 }
 void render3ds_set_psx_mask(unsigned bits) { renderer.psx_mask=bits&3; }
 static void psx_mask(bool texel_stp)
@@ -574,16 +685,18 @@ bool render3ds_draw_triangles(const Render3dsVertex *vertices, size_t count,
     u32 command_words, command_used;
     GPUCMD_GetBuffer(NULL, &command_words, &command_used);
     if (!renderer.in_frame || !vertices || !count || count % 3 ||
-        count > VERTEX_CAPACITY - renderer.stats.vertices_used ||
+        (!room_drawing && count > VERTEX_CAPACITY - renderer.stats.vertices_used) ||
         command_used > command_words || command_words - command_used < 1024) {
         ++renderer.stats.rejected_draws;
         return false;
     }
     if (renderer.empty_clip)
         return true;
-    const unsigned first = renderer.stats.vertices_used;
-    memcpy(renderer.vertices + first, vertices, count * sizeof(*vertices));
-    renderer.stats.vertices_used += count;
+    const unsigned first=room_drawing?room_start:renderer.stats.vertices_used;
+    if(!room_drawing) {
+        if(!eye_row && renderer.vertices+first!=vertices)memcpy(renderer.vertices+first,vertices,count*sizeof(*vertices));
+        renderer.stats.vertices_used+=count;
+    }
     texture_env(texture?(renderer.psx_blend?2:1):0);
     if (texture) {
         if(!renderer.texture_bound || renderer.bound_texture!=&texture->gpu) {
@@ -651,13 +764,18 @@ bool render3ds_draw_psx_ordered(const Render3dsVertex *vertices,size_t count,
     unsigned offset=0,first=0,group=0;PsxBatchBounds bounds={0};
     for(unsigned i=0;i<primitives;i++) {
         unsigned n=sizes[i];const Render3dsVertex *v=vertices+offset;
-        if(n==6 && psx_triangles_overlap(v,v+3)) {
+        // The centre-eye non-overlap proof does not cover folded stereo
+        // quads. Split a varying-depth mixed STP quad before replay.
+        bool varying=stereo_pair && n==6 &&
+            (v[0].a!=v[1].a || v[0].a!=v[2].a || v[0].a!=v[4].a);
+        if(varying || (n==6 && psx_triangles_overlap(v,v+3))) {
             if(group && !render3ds_draw_psx_triangles(vertices+first,group,texture,blend))return false;
             if(!render3ds_draw_psx_triangles(v,3,texture,blend) ||
                !render3ds_draw_psx_triangles(v+3,3,texture,blend))return false;
             offset+=6;first=offset;group=0;continue;
         }
         PsxBatchBounds next=psx_batch_bounds(v,n);
+        if(stereo_pair && v->a>1.f){next.x0-=5.f;next.x1+=5.f;}
         if(group && !psx_batch_disjoint(bounds,next)) {
             if(!render3ds_draw_psx_triangles(vertices+first,group,texture,blend))return false;
             first=offset;group=0;
@@ -668,6 +786,9 @@ bool render3ds_draw_psx_ordered(const Render3dsVertex *vertices,size_t count,
     return !group || render3ds_draw_psx_triangles(vertices+first,group,texture,blend);
 }
 
+#ifdef SH_3DS_GAME
+#include "text_preview.inc"
+#endif
 static void finish_frame(bool present)
 {
     if (!renderer.in_frame)
@@ -681,15 +802,36 @@ static void finish_frame(bool present)
         /* Separate ordered command lists flush the render attachment before it
          * is sampled. GPU-produced VRAM is never flushed from the CPU cache. */
         C3D_FrameSplit(GX_CMDLIST_FLUSH);
+        eye_row=0;
+        float panel=0.f;
         float u=(float)renderer.native_width/renderer.native_color.width,v=renderer.native_height/512.0f;
         unsigned present_width=renderer.native_height>240?320:renderer.native_width;
         float left=((renderer.display?320:400)-(int)present_width)/2.0f;
         float right=left+present_width;
         bool glow=ambient_enabled && !renderer.display && present_width==320 && left==40 && renderer.ambient_target;
+#ifdef SH_3DS_GAME
+        // A single PSX raster (including interlaced title pages) is shared.
+        // Never set stereo_pair here: that flag selects a second world VBO/UV.
+        if(title_panel && glow && !stereo_pair)panel=render3ds_stereo_request(true);
+        if(!renderer.display)stereo_lcd(stereo_pair || panel>0);
+        if(stereo_pair)C3D_BindProgram(&renderer.program);
+#endif
         const Render3dsVertex quad[6]={
             {left,0,0,0,0,1,1,1,1},{right,0,0,u,0,1,1,1,1},{left,240,0,0,v,1,1,1,1},
             {right,0,0,u,0,1,1,1,1},{right,240,0,u,v,1,1,1,1},{left,240,0,0,v,1,1,1,1}};
         memcpy(renderer.present_vertices,quad,sizeof(quad));
+        if(stereo_pair || panel>0) {
+            Render3dsVertex *other=renderer.present_vertices+270;
+            memcpy(other,quad,sizeof(quad));
+            for(unsigned k=0;k<6;k++) {
+                if(stereo_pair)other[k].v+=.5f;
+                else {
+                    other[k].x+=panel_offset(panel,1);
+                    renderer.present_vertices[k].x+=panel_offset(panel,0);
+                }
+            }
+            GSPGPU_FlushDataCache(other,sizeof(quad));
+        }
         C3D_TexEnv *env=C3D_GetTexEnv(0);
         C3D_BufInfo *buffers=C3D_GetBufInfo();BufInfo_Init(buffers);
         BufInfo_Add(buffers,renderer.present_vertices,sizeof(Render3dsVertex),3,0x210);
@@ -740,6 +882,18 @@ static void finish_frame(bool present)
                     memcpy(renderer.present_vertices+n,q,sizeof(q));n+=6;
                 }
             }
+            if(panel>0) {
+                // Both the glow and its letterbox mask must overfill the
+                // moving seam. A shared pair of quads moves behind the menu.
+                for(unsigned j=0;j<12;j++) {
+                    Render3dsVertex *p=renderer.present_vertices+198+j;
+                    int outer=p->x==0 || p->x==400;
+                    float dist=outer?-4.f:46.f;
+                    p->x=j<6?dist:400.f-dist;
+                    p->r=p->g=p->b=panel_gain(panel,dist);
+                    if(renderer.ambient_mask_target)renderer.present_vertices[258+j].x=p->x;
+                }
+            }
             GSPGPU_FlushDataCache(renderer.present_vertices,n*sizeof(Render3dsVertex));
             C3D_RenderTargetClear(renderer.ambient_target,C3D_CLEAR_COLOR,0x000000FF,0);
             C3D_FrameDrawOn(renderer.ambient_target);
@@ -779,56 +933,84 @@ static void finish_frame(bool present)
                 C3D_FrameSplit(GX_CMDLIST_FLUSH);
             }
         } else GSPGPU_FlushDataCache(renderer.present_vertices,sizeof(quad));
-        C3D_RenderTargetClear(renderer.display?renderer.bottom_target:renderer.target,C3D_CLEAR_COLOR,0x000000FF,0);
-        C3D_FrameDrawOn(renderer.display?renderer.bottom_target:renderer.target);
         renderer.stats.lcd_presents++;
-        C3D_Mtx present_projection;
-        Mtx_OrthoTilt(&present_projection,0,renderer.display?320:400,240,0,1,-1,true);
-        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,renderer.projection_location,&present_projection);
-        C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);
-        env=C3D_GetTexEnv(0);C3D_TexEnvInit(env);
-        C3D_TexEnvSrc(env,C3D_Both,GPU_TEXTURE0,0,0);C3D_TexEnvFunc(env,C3D_Both,GPU_REPLACE);
-        if(glow) {C3D_TexBind(0,&renderer.ambient_color);draw_arrays(198,12);}
-        if(glow && renderer.ambient_mask_target) {
-            C3D_TexBind(0,&renderer.ambient_mask);
-            C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ZERO,GPU_SRC_COLOR,GPU_ONE,GPU_ZERO);
-            draw_arrays(258,12);
-            C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);
-        }
-        C3D_TexSetFilter(&renderer.native_color,GPU_NEAREST,GPU_NEAREST);
-        C3D_TexBind(0,&renderer.native_color);
-        draw_arrays(0,6);
-#ifdef SH_3DS_GAME
-        if(!renderer.display && counter_text[0]) {
-            counter_build();
-            if(counter_count) {
-                /* C3D_GetBufInfo marks the state dirty only when called.
-                 * The present-quad draw has already consumed that dirty bit;
-                 * modifying the same struct alone leaves the GPU reading the
-                 * six-vertex quad with the much larger text vertex count. */
-                C3D_BindProgram(&renderer.program);
-                C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,renderer.projection_location,&present_projection);
-                C3D_AttrInfo *attrs=C3D_GetAttrInfo();AttrInfo_Init(attrs);
-                AttrInfo_AddLoader(attrs,0,GPU_FLOAT,3);AttrInfo_AddLoader(attrs,1,GPU_FLOAT,2);
-                AttrInfo_AddLoader(attrs,2,GPU_FLOAT,4);
-                C3D_SetScissor(GPU_SCISSOR_DISABLE,0,0,0,0);
-                C3D_StencilTest(false,GPU_ALWAYS,0,255,255);
-                C3D_AlphaTest(false,GPU_ALWAYS,0);
-                C3D_DepthTest(false,GPU_ALWAYS,GPU_WRITE_COLOR);
-                C3D_TexEnvInit(env);C3D_TexEnvSrc(env,C3D_Both,GPU_PRIMARY_COLOR,0,0);
-                C3D_TexEnvFunc(env,C3D_Both,GPU_REPLACE);
-                C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_SRC_ALPHA,GPU_ONE_MINUS_SRC_ALPHA,GPU_ONE,GPU_ZERO);
-                BufInfo_Init(buffers);BufInfo_Add(buffers,counter_vertices,sizeof(Render3dsVertex),3,0x210);
+        for(unsigned side=0;side<=(unsigned)(stereo_pair || panel>0);side++) {
+            C3D_RenderTarget *lcd=side?right_target:renderer.display?renderer.bottom_target:renderer.target;
+            C3D_RenderTargetClear(lcd,C3D_CLEAR_COLOR,0x000000FF,0);
+            C3D_FrameDrawOn(lcd);
+            if(side) {
+                BufInfo_Init(buffers);
+                BufInfo_Add(buffers,renderer.present_vertices,sizeof(Render3dsVertex),3,0x210);
                 C3D_SetBufInfo(buffers);
-                draw_arrays(0,counter_count);
-                invalidate_draw_state();
             }
+            C3D_Mtx present_projection;
+            Mtx_OrthoTilt(&present_projection,0,renderer.display?320:400,240,0,1,-1,true);
+            C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,renderer.projection_location,&present_projection);
+            C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);
+            env=C3D_GetTexEnv(0);C3D_TexEnvInit(env);
+            C3D_TexEnvSrc(env,C3D_Both,GPU_TEXTURE0,0,0);C3D_TexEnvFunc(env,C3D_Both,GPU_REPLACE);
+            if(panel>0) {
+                float dx=panel_back(panel,side);
+                C3D_Mtx rear;
+                Mtx_OrthoTilt(&rear,-dx,400-dx,240,0,1,-1,true);
+                C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,renderer.projection_location,&rear);
+                C3D_TexEnvSrc(env,C3D_RGB,GPU_TEXTURE0,GPU_PRIMARY_COLOR,0);
+                C3D_TexEnvFunc(env,C3D_RGB,GPU_MODULATE);
+            }
+            if(glow) {C3D_TexBind(0,&renderer.ambient_color);draw_arrays(198,12);}
+            if(panel>0) {
+                env=C3D_GetTexEnv(0);
+                C3D_TexEnvFunc(env,C3D_RGB,GPU_REPLACE);
+            }
+            if(glow && renderer.ambient_mask_target) {
+                C3D_TexBind(0,&renderer.ambient_mask);
+                C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ZERO,GPU_SRC_COLOR,GPU_ONE,GPU_ZERO);
+                draw_arrays(258,12);
+                C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);
+            }
+            C3D_TexSetFilter(&renderer.native_color,GPU_NEAREST,GPU_NEAREST);
+            C3D_TexBind(0,&renderer.native_color);
+            if(panel>0)C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,renderer.projection_location,&present_projection);
+            draw_arrays(side?270:0,6);
+#ifdef SH_3DS_GAME
+            if(!renderer.display && counter_text[0]) {
+                if(!side)counter_build();
+                if(counter_count) {
+                    /* C3D_GetBufInfo marks the state dirty only when called.
+                     * The present-quad draw has already consumed that dirty bit;
+                     * modifying the same struct alone leaves the GPU reading the
+                     * six-vertex quad with the much larger text vertex count. */
+                    C3D_BindProgram(&renderer.program);
+                    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER,renderer.projection_location,&present_projection);
+                    C3D_AttrInfo *attrs=C3D_GetAttrInfo();AttrInfo_Init(attrs);
+                    AttrInfo_AddLoader(attrs,0,GPU_FLOAT,3);AttrInfo_AddLoader(attrs,1,GPU_FLOAT,2);
+                    AttrInfo_AddLoader(attrs,2,GPU_FLOAT,4);
+                    C3D_SetScissor(GPU_SCISSOR_DISABLE,0,0,0,0);
+                    C3D_StencilTest(false,GPU_ALWAYS,0,255,255);
+                    C3D_AlphaTest(false,GPU_ALWAYS,0);
+                    C3D_DepthTest(false,GPU_ALWAYS,GPU_WRITE_COLOR);
+                    C3D_TexEnvInit(env);C3D_TexEnvSrc(env,C3D_Both,GPU_PRIMARY_COLOR,0,0);
+                    C3D_TexEnvFunc(env,C3D_Both,GPU_REPLACE);
+                    C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_SRC_ALPHA,GPU_ONE_MINUS_SRC_ALPHA,GPU_ONE,GPU_ZERO);
+                    BufInfo_Init(buffers);BufInfo_Add(buffers,counter_vertices,sizeof(Render3dsVertex),3,0x210);
+                    C3D_SetBufInfo(buffers);
+                    draw_arrays(0,counter_count);
+                    invalidate_draw_state();
+                }
+            }
+#endif
         }
+#ifdef SH_3DS_GAME
+        text_preview_present();
 #endif
     }
     osTickCounterUpdate(&renderer.cpu_timer);
     renderer.stats.cpu_prepare_ms = osTickCounterRead(&renderer.cpu_timer);
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
+#ifdef SH_3DS_GAME
+    queue_outstanding=true;
+    ++queue_parts;
+#endif
     renderer.pending_draw=renderer.stats.draw_calls!=0;
     renderer.stats.command_buffer_usage = C3D_GetCmdBufUsage();
     renderer.in_frame = false;
@@ -927,6 +1109,18 @@ void render3ds_texture_destroy(Render3dsTexture *texture)
 }
 
 #ifdef SH_3DS_GAME
+bool render3ds_texture_update_feedback(Render3dsTexture *texture,const uint16_t *source,
+                                       unsigned width,unsigned height)
+{
+    if(!renderer.stats.ready || renderer.in_frame || !texture ||
+       texture->gpu.width!=512 || texture->gpu.height!=256)return false;
+    wait_idle();
+    PROFILE_START(start);
+    if(!game_feedback_tiles(texture->gpu.data,source,width,height))return false;
+    PROFILE_END(GP_DECODE,start);PROFILE_COUNT(GC_DECODES,1);
+    flush_texture(texture);
+    return true;
+}
 bool render3ds_texture_update_tiles(Render3dsTexture *texture,void *decode,
                                    unsigned x0,unsigned y0,unsigned x1,unsigned y1)
 {

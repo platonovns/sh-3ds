@@ -3,3 +3,19 @@
 # Preserve baseline source identity: mixed final line ending is intentional.
 3ds_port/source/game_lower.c -text whitespace=cr-at-eol
 3ds_port/source/school_anim_relocate.c -text whitespace=cr-at-eol
+3ds_port/stage11a_b/OldEnvelope.inc -text whitespace=cr-at-eol
+
+# Preserve imported v0.9.2 input bytes hashed by build_identity.py.
+3ds_port/source/game_audio_cd.c -text whitespace=cr-at-eol
+3ds_port/source/game_native.c -text whitespace=cr-at-eol
+3ds_port/source/regional_table.c -text whitespace=cr-at-eol
+3ds_port/source/regional_text.c -text whitespace=cr-at-eol
+3ds_port/include/game_disc_path.h -text whitespace=cr-at-eol
+3ds_port/include/regional_overlay_layout.inc -text whitespace=cr-at-eol
+3ds_port/include/regional_table.h -text whitespace=cr-at-eol
+3ds_port/include/sh_disc.h -text whitespace=cr-at-eol
+src/main/main.c -text whitespace=cr-at-eol
+src/bodyprog/events/title.c -text whitespace=cr-at-eol
+src/bodyprog/sys/fs_screens.c -text whitespace=cr-at-eol
+src/bodyprog/text/map_msg_display.c -text whitespace=cr-at-eol
+pc_port/src/pc_kanji.c -text whitespace=cr-at-eol

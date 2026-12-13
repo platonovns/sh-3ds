@@ -866,6 +866,165 @@ int GTE_RotTransPers(int idx, int lm)
 	return h_over_sz3;
 }
 
+#if defined(SH_3DS_GAME) || defined(OLD_GEOMETRY_TEST)
+// ReadGeomOffset would discard subpixel offsets. The clipping cache
+// must see even those changes at the edge of a triangle.
+extern "C" void old_room_projection(int *out)
+{
+    out[0]=C2_OFX;out[1]=C2_OFY;out[2]=C2_H;
+}
+
+// Shared arithmetic for the in-place world path and the out-of-place
+// character path. The caller still executes the final padded RTPT.
+static inline void old_project_range(const DVECTOR *src, const short *zIn,
+                                     DVECTOR *xy, short *depth, int count)
+{
+    const int ox=C2_OFX, oy=C2_OFY;
+    const unsigned short h=C2_H;
+    for(int i=0;i<count;i++) {
+        const int x=src[i].vx, y=src[i].vy, z=zIn[i];
+        // Same arithmetic shift and signed low word as A1/A2/A3.
+        const auto row = [=](int a,int b,int c,int t) {
+            return int(t + ((1LL*a*x + 1LL*b*y + 1LL*c*z) >> 12));
+        };
+        const int u=row(C2_R11,C2_R12,C2_R13,C2_TRX);
+        const int v=row(C2_R21,C2_R22,C2_R23,C2_TRY);
+        const int w=row(C2_R31,C2_R32,C2_R33,C2_TRZ);
+        const int sz=w<0 ? 0 : w>65535 ? 65535 : w;
+        const unsigned q=gte_divide(h,sz);
+        const int scale=q>0x1ffff ? 0x1ffff : int(q);
+        const auto project = [scale](int value,int offset) {
+            const int ir=value<-32768 ? -32768 : value>32767 ? 32767 : value;
+            const int s=int((offset + 1LL*ir*scale)>>16);
+            return s<-1024 ? -1024 : s>1023 ? 1023 : s;
+        };
+        xy[i].vx=project(u,ox);
+        xy[i].vy=project(v,oy);
+        depth[i]=short(sz);
+    }
+}
+extern "C" void old_project_prefix(DVECTOR *xy, short *depth, int count)
+{
+    old_project_range(xy,depth,xy,depth,count);
+}
+
+// One last RTPT overwrites all data except for SZ0, which comes from
+// the previous SZ3. Supply that single value before the real instruction.
+extern "C" void old_actor_project(const DVECTOR *src, const short *zIn,
+                                  DVECTOR *xy, short *depth, int count)
+{
+    old_project_range(src,zIn,xy,depth,count);
+    C2_SZ3=(unsigned short)depth[count-1];
+}
+
+// A bone origin has zero local displacement. Use the same reciprocal,
+// IR saturation and screen limits as RTPS without touching the FIFO.
+extern "C" int old_bone_origin(const MATRIX *view,DVECTOR *xy)
+{
+    int z=view->t[2];
+    z=z<0?0:z>65535?65535:z;
+    unsigned q=gte_divide(C2_H,z);
+    int scale=q>0x1ffff?0x1ffff:int(q);
+    auto channel=[scale](int t,int offset) {
+        int ir=t<-32768?-32768:t>32767?32767:t;
+        int s=int((offset+1LL*ir*scale)>>16);
+        return s<-1024?-1024:s>1023?1023:s;
+    };
+    xy->vx=channel(view->t[0],C2_OFX);
+    xy->vy=channel(view->t[1],C2_OFY);
+    return z;
+}
+
+// Only the batched actor path uses this. func_8005A478 constructs a
+// temporary rotation matrix with V0 also as its third row. Keep its
+// scratch results, without loading and restoring an emulated camera.
+extern "C" int old_bone_cone(short m[3][3],const SVECTOR *pos,int length,DVECTOR *xy)
+{
+    // Match Q12(-position)/length truncated toward zero, including
+    // negation of -32768 before narrowing V0. One reciprocal serves
+    // all axes. |n| <= 2^27, so floor(2^31/d) underestimates the
+    // quotient by less than one unit. Test the exact remainder.
+    unsigned d=length<0?0u-unsigned(length):unsigned(length);
+    if(!d)d=1;
+    const unsigned reciprocal=0x80000000u/d;
+    auto axis=[=](int p) {
+        const unsigned n=unsigned(p<0?-p:p)*4096u;
+        unsigned q=unsigned((1ULL*n*reciprocal)>>31);
+        q+=n-q*d>=d;
+        return short((p>0)!=(length<0)?-int(q):int(q));
+    };
+    m[1][0]=axis(pos->vx);m[1][1]=axis(pos->vy);m[1][2]=axis(pos->vz);
+    const int x=m[2][0]=short(-pos->vx);
+    const int y=m[2][1]=short(-pos->vy);
+    const int z=m[2][2]=short(-pos->vz);
+    const unsigned sz=unsigned((1LL*x*x+1LL*y*y+1LL*z*z)>>12);
+    const unsigned q=gte_divide(16,sz>65535?65535:sz);
+    const int scale=q>0x1ffff?0x1ffff:int(q);
+    auto screen=[=](const short *row) {
+        const int v=int((1LL*row[0]*x+1LL*row[1]*y+1LL*row[2]*z)>>12);
+        // OFX=OFY=-1024, then the original adds 1024 after saturation.
+        const int ir=v<0?0:v>32767?32767:v;
+        const unsigned s=(unsigned(ir)*unsigned(scale))>>16;
+        return short(s>2047?2047:s);
+    };
+    xy->vx=screen(m[0]);xy->vy=screen(m[1]);
+    // The light projection precedes the DQA and DQB writes for this
+    // bone. Preserve the previous registers, including the first bone.
+    const int dp=int((C2_DQB+1LL*C2_DQA*scale)>>12);
+    // ReadGeomOffset + SetGeomOffset round-trip truncates fractional bits.
+    C2_OFX&=~65535;C2_OFY&=~65535;
+    return dp<0?0:dp>4096?4096:dp;
+}
+
+// Character point and directional lighting use only row 1. Do not
+// change any GTE register here. The original last NCT writes RGB0..2,
+// IR/MAC and FLAG, including the original mesh's padded lanes.
+extern "C" int old_actor_normals(const signed char *normals, int *out, int count)
+{
+    if(C2_L21 || C2_L22 || C2_L23 || C2_L31 || C2_L32 || C2_L33)return 0;
+    const int lx=C2_L11, ly=C2_L12, lz=C2_L13;
+    const int cr=C2_LR1, cg=C2_LG1, cb=C2_LB1;
+    const int br=C2_RBK, bg=C2_GBK, bb=C2_BBK;
+    const unsigned code=unsigned(C2_CODE)<<24;
+    for(int i=0;i<count;++i,normals+=4) {
+        // NCT has sf=1 and lm=1. Each signed component is loaded
+        // multiplied by 32. The dot product before scaling fits 25 bits.
+        const int dp=(lx*normals[0]+ly*normals[1]+lz*normals[2])>>7;
+        const int ir=dp<0?0:dp>32767?32767:dp;
+        const auto channel=[ir](int c,int back) {
+            // Keep the 32-bit MAC low word after adding the background.
+            const int mac=int(unsigned(back)+unsigned((c*ir)>>12));
+            return unsigned(mac<0?0:mac>4095?255:mac>>4);
+        };
+        out[i]=int(code|channel(cr,br)|(channel(cg,bg)<<8)|(channel(cb,bb)<<16));
+    }
+    return count;
+}
+// func_80057658 sets T=0 and uses the light-relative vector as both
+// row 2 and V0. Only SXY and IR0 survive to the intensity calculation.
+// Four final normals always go through RTPS to repopulate the full FIFO.
+extern "C" unsigned char old_light_value(int x,int y,int z,int base,int ceiling)
+{
+    const int sz=int((1LL*x*x+1LL*y*y+1LL*z*z)>>12);
+    const unsigned q=gte_divide(C2_H,sz>65535 ? 65535 : sz);
+    const int scale=q>0x1ffff ? 0x1ffff : int(q);
+    const auto channel = [=](int a,int b,int c,int offset) {
+        const int value=int((1LL*a*x+1LL*b*y+1LL*c*z)>>12);
+        const int ir=value<-32768 ? -32768 : value>32767 ? 32767 : value;
+        const int s=int((offset+1LL*ir*scale)>>16);
+        return (s<-1024 ? -1024 : s>1023 ? 1023 : s)+1024;
+    };
+    const int u=channel(C2_R11,C2_R12,C2_R13,C2_OFX);
+    const int v=channel(C2_R21,C2_R22,C2_R23,C2_OFY);
+    const int d=int((C2_DQB+1LL*C2_DQA*scale)>>12);
+    const int dp=d<0 ? 0 : d>4096 ? 4096 : d;
+    const int diffuse=((u*v+v*(dp>>4))>>5)-16;
+    const int ambient=(u>>1)+(dp>>2);
+    const int sum=base+(diffuse<0 ? 0 : diffuse)+(ambient>48 ? 48 : ambient);
+    return sum>ceiling ? ceiling : sum;
+}
+#endif
+
 int GTE_operator(int op)
 {
 #ifdef SH_3DS_GAME

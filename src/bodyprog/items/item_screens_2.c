@@ -104,10 +104,23 @@ void Game_TimerUpdate(void) // 0x8004C8DC
     #undef TIME_290_OVERFLOW_MAX
 }
 
+#ifdef SH_3DS_GAME
+#include "inventory_clock.h"
+extern _Bool game3ds_is_new;
+int game3ds_inventory_steps = 1;
+#endif
+
 void GameState_ItemScreens_Update(void) // 0x8004C9B0
 {
     Gfx_StringSetColor(StringColorId_White);
     func_800363D0();
+
+#ifdef SH_3DS_GAME
+    static unsigned phase;
+    game3ds_inventory_steps = inventory_ticks(&phase, g_DeltaTimeRaw,
+        !game3ds_is_new && g_GameWork.gameState == GameState_InventoryScreen &&
+        g_GameWork.gameStateSteps[1] == 1 && ScreenFade_IsNone());
+#endif
 
     // Update timer if current screen is inventory.
     if (g_GameWork.gameStateSteps[1] < 21)
@@ -583,7 +596,11 @@ void Inventory_Logic(void) // 0x8004D518
 
     Inventory_DirectionalInputSet();
 
+#ifdef SH_3DS_GAME
+    g_Inventory_SelectionBordersDraw += game3ds_inventory_steps;
+#else
     g_Inventory_SelectionBordersDraw++;
+#endif
 
     if (g_Inventory_SelectionBordersDraw >= 8)
     {

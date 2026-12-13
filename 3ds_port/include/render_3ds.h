@@ -33,6 +33,10 @@ typedef struct {
 } Render3dsStats;
 
 bool render3ds_init(void);
+float render3ds_stereo_request(bool world);
+unsigned render3ds_eye_count(void);
+bool render3ds_right_eye(void);
+void render3ds_stereo_off(void);
 void render3ds_shutdown(void);
 const Render3dsStats *render3ds_stats(void);
 
@@ -58,7 +62,7 @@ bool render3ds_set_scissor(int left, int top, int right, int bottom);
 void render3ds_end_frame(void);
 void render3ds_end_psx_part(void);
 bool render3ds_present_psx(void);
-void render3ds_ambient_enable(bool enabled);
+void render3ds_ambient_enable(bool enabled,bool title);
 void render3ds_wait_idle(void);
 bool render3ds_draw_psx_triangles(const Render3dsVertex *vertices, size_t count,
                                 Render3dsTexture *texture, unsigned blend);
@@ -85,6 +89,8 @@ void render3ds_texture_destroy(Render3dsTexture *texture);
 typedef bool (*Render3dsReadRow)(void *context, unsigned y, uint8_t *rgba, unsigned width);
 /* Update an existing allocation outside a frame; drains pending GPU reads. */
 bool render3ds_texture_update_rows(Render3dsTexture *texture, Render3dsReadRow read, void *context);
+bool render3ds_texture_update_feedback(Render3dsTexture *texture,const uint16_t *source,
+                                       unsigned width,unsigned height);
 bool render3ds_texture_update_tiles(Render3dsTexture *texture,void *decode,
                                    unsigned x0,unsigned y0,unsigned x1,unsigned y1);
 Render3dsTexture *render3ds_texture_create_rows(unsigned logical_width, unsigned logical_height,

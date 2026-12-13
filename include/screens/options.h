@@ -28,7 +28,10 @@ typedef enum _OptionsMenuState
     OptionsMenuState_EnterExtraOptions = 13, /** Entering extra options menu. */
     OptionsMenuState_ExtraOptions      = 14, /** In extra options menu. */
     OptionsMenuState_LeaveExtraOptions = 15, /** Leaving extra options menu. */
-#ifdef SH_PC_PORT
+#ifdef SH_3DS_GAME
+    OptionsMenuState_3dsOptions       = 19,
+#endif
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     OptionsMenuState_EnterPcOptions    = 16, /** PC: entering PC options menu. */
     OptionsMenuState_PcOptions         = 17, /** PC: in PC options menu. */
     OptionsMenuState_LeavePcOptions    = 18  /** PC: leaving PC options menu. */
@@ -47,7 +50,10 @@ typedef enum _MainOptionsMenuEntry
     MainOptionsMenuEntry_Sound          = 6,
     MainOptionsMenuEntry_BgmVolume      = 7,
     MainOptionsMenuEntry_SfxVolume      = 8,
-#ifdef SH_PC_PORT
+#ifdef SH_3DS_GAME
+    MainOptionsMenuEntry_3dsOptions     = 9,
+    MainOptionsMenuEntry_Count          = 10
+#elif defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     MainOptionsMenuEntry_FmvVolume      = 9, /** PC: XA (FMV/voice) stream volume. */
 
     MainOptionsMenuEntry_Count          = 10
@@ -121,7 +127,7 @@ typedef enum _ControllerMenuState
     ControllerMenuState_Count   = 4
 } e_ControllerMenuState;
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
 /* The launcher owns the bindings now, so the preset column is EXIT plus a
  * read-only USER row; TYPE 2/3 are PSX alternate presets with nothing to apply. */
 #define CONTROLLER_MENU_ROW_COUNT 2
@@ -187,7 +193,7 @@ void Options_ExtraOptionsMenu_Control(void);
 /** @brief Controller for the main options menu. Handles menu states, user input, and graphics draw calls. */
 void Options_MainOptionsMenu_Control(void);
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
 /** @brief PC: controller for the two-page PC Options menu (repurposed Screen Position entry). */
 void Options_PcOptionsMenu_Control(void);
 #endif
@@ -198,7 +204,7 @@ void Options_MainOptionsMenu_BgmVolumeBarDraw(void);
 /** @brief Draws an SFX volume bar in the main options menu. */
 void Options_MainOptionsMenu_SfxVolumeBarDraw(void);
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
 /** @brief PC: draws the FMV/voice (XA) volume bar in the main options menu. */
 void Options_MainOptionsMenu_FmvVolumeBarDraw(void);
 #endif

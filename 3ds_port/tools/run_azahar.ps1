@@ -2,13 +2,16 @@
 param(
     [string]$Azahar = 'C:\azahar-windows\azahar.exe',
     [string]$ImageDirectory,
+    [string]$RuntimeDirectory,
     [ValidateSet('Diagnostic','Game')][string]$Target = 'Diagnostic',
     [string]$Rom,
     [switch]$Build,
     [switch]$Restart,
     [ValidateSet('Stage41','Title','Scene','None')][string]$Expect = 'Stage41',
+    [ValidateRange(1,100000)][int]$MinMapFrames = 60,
     [switch]$AutoMenu,
     [switch]$AutoGameplay,
+    [switch]$Old3DS,
     [switch]$AutoStationary,
     [switch]$Profile,
     [switch]$AutoRunning,
@@ -21,13 +24,20 @@ param(
 $ErrorActionPreference = 'Stop'
 $port = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $repo = Split-Path $port -Parent
-$runtime = Join-Path $port 'build\azahar'
+$runtime = if ($RuntimeDirectory) { [IO.Path]::GetFullPath($RuntimeDirectory) }
+           else { Join-Path $port 'build\azahar' }
 $userDir = Join-Path $runtime 'user'
 if (-not $ImageDirectory) { $ImageDirectory = Join-Path $repo 'sh1_data' }
 $ImageDirectory = (Resolve-Path -LiteralPath $ImageDirectory).Path
 $Azahar = (Resolve-Path -LiteralPath $Azahar).Path
-foreach ($name in @('sh1.bin','sh1.cue')) {
-    if (-not (Test-Path -LiteralPath (Join-Path $ImageDirectory $name) -PathType Leaf)) { throw "Missing $name in $ImageDirectory" }
+if (-not (Test-Path -LiteralPath (Join-Path $ImageDirectory 'sh1.bin') -PathType Leaf)) {
+    $images = @(Get-ChildItem -LiteralPath $ImageDirectory -File -Filter '*.bin')
+    if ($Target -ne 'Game' -or $images.Count -ne 1 -or
+        -not (Test-Path -LiteralPath ([IO.Path]::ChangeExtension($images[0].FullName,'.cue')))) {
+        throw "Expected a single matching BIN/CUE pair in $ImageDirectory"
+    }
+} elseif (-not (Test-Path -LiteralPath (Join-Path $ImageDirectory 'sh1.cue') -PathType Leaf)) {
+    throw "Missing sh1.cue in $ImageDirectory"
 }
 $running = @(Get-Process azahar -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $Azahar})
 if ($running.Count) {
@@ -93,7 +103,7 @@ cpu_clock_percentage\default=false
 cpu_clock_percentage=100
 [System]
 is_new_3ds\default=false
-is_new_3ds=true
+is_new_3ds=$((!$Old3DS).ToString().ToLowerInvariant())
 [Renderer]
 graphics_api\default=false
 graphics_api=1
@@ -125,7 +135,7 @@ Copy-Item -LiteralPath $rom -Destination $snapshot
 Copy-Item -LiteralPath $configPath -Destination (Join-Path $run 'qt-config.ini')
 $sourceHash = (Get-FileHash -LiteralPath $rom -Algorithm SHA256).Hash.ToLowerInvariant()
 if ((Get-FileHash -LiteralPath $snapshot -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sourceHash) { throw 'Build snapshot mismatch' }
-$identityMatch = [regex]::Match([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($snapshot)), 'stage11a-cpu-[AB]-src-[0-9a-f]{16}|stage11a\.[0-9]-(?:control-(?:profile|timing)|lifetime|tracefix)-src-[0-9a-f]{16}|stage(?:[4-9]|10)\.[0-9](?:-dev[1-9]|-cpurec)?-src-[0-9a-f]{16}')
+$identityMatch = [regex]::Match([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($snapshot)), 'SH1-v0\.9\.5-exp-src-[0-9a-f]{11}|SH1-New3DS-v0\.9\.2-exp-src-[0-9a-f]{11}|stage11a-cpu-[AB]-src-[0-9a-f]{16}|stage11a\.[0-9]-(?:control-(?:profile|timing)|lifetime|tracefix)-src-[0-9a-f]{16}|stage(?:[4-9]|10)\.[0-9](?:-dev[1-9]|-cpurec)?-src-[0-9a-f]{16}')
 $buildIdentity = if ($identityMatch.Success) { $identityMatch.Value } else { $null }
 $started = Get-Date
 if($AutoRunning -or $AutoGarage) { $AutoGameplay=$true }
@@ -199,12 +209,14 @@ try {
         if ($Expect -in @('Title','Scene') -and (Test-Path -LiteralPath (Join-Path $run 'stage4_status.txt'))) {
             $status = Get-Content -LiteralPath (Join-Path $run 'stage4_status.txt') -Raw
             if ($buildIdentity -and $status -notmatch ('(?m)^build=' + [regex]::Escape($buildIdentity) + '\r?$')) { Start-Sleep -Milliseconds 250; continue }
-            if ($status -match 'first_failure=([1-9][0-9]*)') { throw "Title checkpoint failure: $status" }
+            if ($status -match 'report_complete=1' -and $status -match 'first_failure=([1-9][0-9]*)') {
+                throw "Game checkpoint failure: $status"
+            }
             if ($Expect -eq 'Title' -and $status -match 'report_complete=1' -and $status -match 'checkpoint=TITLE_FRAME_SUBMITTED') {
                 $manifest.result='TITLE_REPORT_READY_VISUAL_REVIEW_REQUIRED'; break
             }
             if ($Expect -eq 'Scene' -and $status -match 'report_complete=1' -and $status -match 'checkpoint=MAP0_FRAME_SUBMITTED' -and
-                $status -match '(?m)^map_frames=(\d+)' -and [int]$Matches[1] -ge 60) {
+                $status -match '(?m)^map_frames=(\d+)' -and [int]$Matches[1] -ge $MinMapFrames) {
                 $manifest.result='MAP0_REPORT_READY_VISUAL_REVIEW_REQUIRED'; break
             }
         }

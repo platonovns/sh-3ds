@@ -4,7 +4,9 @@
 #include <string.h>
 
 #include "kanji_font.inc"
+#ifndef SH_3DS_GAME
 #include "kanji_font_cn.inc"
+#endif
 
 /* Atlas geometry. Cells are 12x16 pixels = 3 VRAM halfwords wide at 4bpp.
  * A cell never straddles a 64-halfword texture page: each page column holds
@@ -83,9 +85,11 @@ static const unsigned char* GlyphBits(unsigned short sjis)
     /* The Chinese translation keeps the kuten codes and redefines the glyphs at
      * ku 16..47, so only that run of the blob differs; everything else (kana,
      * punctuation, the kanji outside the run) stays Japanese either way. */
+#ifndef SH_3DS_GAME
     if (s_UseChinese && g >= KANJI_CN_FIRST && g < KANJI_CN_FIRST + KANJI_CN_COUNT)
         return &KANJI_FONT_BITS_CN[(g - KANJI_CN_FIRST) * 32];
 
+#endif
     return &KANJI_FONT_BITS[g * 32];
 }
 

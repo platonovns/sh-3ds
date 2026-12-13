@@ -50,7 +50,7 @@ if a.renderer_reference_r5:
     dest=dest.with_name(dest.name+'-renderer-r5');dest.mkdir(exist_ok=True)
 base=p/'silenthill_game.elf'
 base_sha=hashlib.sha256(base.read_bytes()).hexdigest()
-identity=re.search(r'"(stage[^"]+)"',(p/'build/build_identity.h').read_text())[1]
+identity=re.search(r'#define\s+SH_BUILD_ID\s+"([^"]+)"',(p/'build/build_identity.h').read_text())[1]
 assert identity.encode() in base.read_bytes(),'Build the normal ELF after prepare first'
 flags=(p/'build-game/flags').read_text().splitlines()
 assert 'SH_3DS_DEV_' not in '\n'.join(flags),'Base objects must be production objects'

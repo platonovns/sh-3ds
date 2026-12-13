@@ -4,6 +4,7 @@
 #endif
 #ifdef SH_3DS_GAME
 #include "game3ds.h"
+#include "game_controls.h"
 #endif
 
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
@@ -123,7 +124,7 @@ u8           D_800BCDD4;
 s_EventData* g_MapEventData;
 
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
-/* Backup of D_800BCDB0 — the original gets zeroed between SysState_LoadArea_Update
+/* Backup of D_800BCDB0 вЂ” the original gets zeroed between SysState_LoadArea_Update
  * and AreaLoad_UpdatePlayerPosition (unknown cause, possibly BSS overlap or bzero).
  * We save it right after assignment and restore before use. */
 static s_MapPoint2d s_PC_D_800BCDB0_Backup;
@@ -268,7 +269,7 @@ void GameState_InGame_Update(void) // 0x80038BD4
                 _ssPrev = _ss;
             }
             if (_ss < 0 || _ss >= _ssMax) {
-                SH_DBG("[SYSSTATE] OOB sysState=%d max=%d — reset to Gameplay", _ss, _ssMax);
+                SH_DBG("[SYSSTATE] OOB sysState=%d max=%d вЂ” reset to Gameplay", _ss, _ssMax);
                 g_SysWork.sysState = SysState_Gameplay;
             } else {
                 g_SysStateFuncs[_ss]();
@@ -320,6 +321,9 @@ void GameState_InGame_Update(void) // 0x80038BD4
     }
 
     Screen_CutsceneCameraStateUpdate();
+#ifdef SH_3DS_GAME
+    if(game3ds_camera_mode())Game3ds_CameraReticle();
+#endif
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     { extern void Pc_CrosshairDraw(void); Pc_CrosshairDraw(); }
 #endif
@@ -331,12 +335,15 @@ void GameState_InGame_Update(void) // 0x80038BD4
     {
         World_NearbyPlayerCollisionTriggersGet();
         vcMoveAndSetCamera(false, false, false, false, false, false, false, false);
+#ifdef SH_3DS_GAME
+        if(game3ds_camera_mode())Game3ds_AltCameraApply();
+#endif
 
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         /* Original camera system (vcMoveAndSetCamera above) uses camera road
          * data from the map overlay to position fixed-angle cameras like the
          * PSX game. The fallback third-person chase cam was a placeholder
-         * before the road system worked. Now removed — original cameras active.
+         * before the road system worked. Now removed вЂ” original cameras active.
          * Debug camera (numpad *) still works independently. */
         /* Alternate cameras (TPS/OTS/FPS, and the numpad free cam) replace the
          * view matrix that vcMoveAndSetCamera just published, so they MUST run
@@ -382,7 +389,7 @@ void GameState_InGame_Update(void) // 0x80038BD4
         /* NOTE: a per-frame `flags |= AnimFlag_Visible` force-set used to live
          * here (early-port band-aid for Harry staying invisible after
          * cutscenes; the real cause was the merge-era selector mis-mapping
-         * fixed in world_draw.c). It overrode every legitimate cutscene hide —
+         * fixed in world_draw.c). It overrode every legitimate cutscene hide вЂ”
          * e.g. the intro's LookAtDeadBody shot clears AnimFlag_Visible so
          * Harry doesn't block the camera, and PC showed his face anyway. */
 
@@ -411,7 +418,7 @@ void GameState_InGame_Update(void) // 0x80038BD4
              * rendered unfogged via a temporary isFogEnabled=0 wrap here).
              * The corruption that wrap hid was the s16 per-vertex depth
              * passing the fogRamp range test when a GTE SZ >= 32768 read
-             * back negative — fixed at the lookup itself (PC_FOG_VTX_RAMP
+             * back negative вЂ” fixed at the lookup itself (PC_FOG_VTX_RAMP
              * in bodyprog_80055028.c), so the full fog+lighting pipeline
              * is safe for characters. */
             Pc_Pick_CharaPreDraw(&g_SysWork.playerWork.player, -1, g_SysWork.playerBoneCoords);
@@ -640,7 +647,7 @@ void SysState_Gameplay_Update(void) // 0x80038BD4
     else if (g_Controller0->clickedBtnFlags & g_GameWorkPtr->config.controllerConfig.map)
     {
         /* NOTE: holding g_PsxPresentLastFrame here to mask the map-open black
-         * flash was reverted — it leaked the held gameplay frame into the
+         * flash was reverted вЂ” it leaked the held gameplay frame into the
          * VRAM/sky feedback, ghosting in the sky + pillarbox bars after the map
          * closed. The brief black flash is the lesser evil. */
         SysWork_StateSetNext(SysState_MapScreen);
@@ -680,8 +687,8 @@ void SysState_GamePaused_Update(void) // 0x800391E8
     /* PC: present the captured last gameplay frame under the PAUSED text.
      * PSX never auto-cleared the framebuffer, so pausing simply left the
      * last InGame render on screen. The old PC approach re-rendered chunks
-     * + Harry here, which missed everything drawn from update paths —
-     * enemies, particles, effects — and rendered Harry without the
+     * + Harry here, which missed everything drawn from update paths вЂ”
+     * enemies, particles, effects вЂ” and rendered Harry without the
      * gameplay path's lighting wrapper (he turned gray). PsyCross now
      * captures every composed frame; holding g_PsxPresentLastFrame
      * re-presents it each frame with only this state's UI on top, so the
@@ -955,7 +962,7 @@ void SysState_MapScreen_Update(void) // 0x800396D4
          * collision-trigger updates (~lines 204/214) gate on BgmStatusFlag_Pause;
          * without re-setting it each tick the player can walk into and fire
          * triggers behind the message. Mirrors the SysState_GamePaused fix.
-         * Present the captured last gameplay frame behind the message —
+         * Present the captured last gameplay frame behind the message вЂ”
          * the pause gate skips all world/character rendering. */
         g_SysWork.bgmStatusFlags |= BgmStatusFlag_Pause;
         {
@@ -1106,7 +1113,7 @@ void SysState_LoadArea_Update(void) // 0x80039C40
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     /* Crash dump from 2026-05-01 23:49 had FAILURE_BUCKET_ID
      * INVALID_POINTER_READ at SysState_LoadArea_Update+0x3fe with no
-     * preceding [DOOR] log entry — meaning the crash is somewhere
+     * preceding [DOOR] log entry вЂ” meaning the crash is somewhere
      * before line 779's SH_DBG fires. The function dereferences
      * g_MapEventData and g_MapOverlayHdr.mapPoints
      * heavily, so guard them first and log enough state to localize. */
@@ -1247,7 +1254,7 @@ void SysState_LoadArea_Update(void) // 0x80039C40
      * g_MapEventData after the map load is a use-after-free; on PC it
      * crashed with INVALID_POINTER_READ at the disabledEventFlag access
      * (movzx eax, word ptr [rax+2]). Crash hash db439cd4 in dump
-     * 2026-05-02 — same scenario kept reproducing because the lifetime
+     * 2026-05-02 вЂ” same scenario kept reproducing because the lifetime
      * mismatch is in the source flow, not in any of our PC shims. */
     s16 _eventData_disabledEventFlag = g_MapEventData->disabledEventFlag;
     u32 _eventData_field_8_24        = g_MapEventData->field_8_24;
@@ -1526,7 +1533,7 @@ void SysState_EventCallback_Update(void) // 0x8003A3C8
     /* Guard OOB: mapEventFuncs arrays vary per map (e.g. map0_s02 has 7).
      * A stale lastUsedItem can produce a garbage param well past the end. */
     if (g_MapEventParam < 0 || g_MapEventParam >= 64) {
-        SH_DBG("[SS] EventCallFunc param=%d OOB — skip", g_MapEventParam);
+        SH_DBG("[SS] EventCallFunc param=%d OOB вЂ” skip", g_MapEventParam);
         g_SysWork.sysState = SysState_Gameplay;
         return;
     }
@@ -1541,7 +1548,7 @@ void SysState_EventCallback_Update(void) // 0x8003A3C8
         }
     }
     if (g_MapOverlayHdr.mapEventFuncs[g_MapEventParam] == NULL) {
-        SH_DBG("[SS] EventCallFunc NULL — skip");
+        SH_DBG("[SS] EventCallFunc NULL вЂ” skip");
         g_SysWork.sysState = SysState_Gameplay;
         return;
     }
@@ -1647,7 +1654,9 @@ void SysState_GameOver_Update(void) // 0x8003A52C
             // Store current shown `tipIdx`, later `sysStateSteps == 7` will set it inside `seenGameOverTips`.
             prevTipIdx = tipIdx;
 
-#if VERSION_REGION_IS(NTSC)
+#ifdef SH_3DS_GAME
+            Fs_QueueStartReadTim((g_GameRegion==Region_JPN?FILE_TIM_TIPS_J01_TIM:FILE_TIM_TIPS_E01_TIM)+tipIdx,FS_BUFFER_1,&g_DeathTipImg);
+#elif VERSION_REGION_IS(NTSC)
             Fs_QueueStartReadTim(FILE_TIM_TIPS_E01_TIM + tipIdx, FS_BUFFER_1, &g_DeathTipImg);
 #elif VERSION_REGION_IS(NTSCJ)
             Fs_QueueStartReadTim(FILE_TIM_TIPS_J01_TIM + tipIdx, FS_BUFFER_1, &g_DeathTipImg);
@@ -1784,7 +1793,7 @@ void GameState_MapEvent_Update(void) // 0x8003AA4C
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     if (g_MapEventParam < 0 || g_MapEventParam >= 64
         || g_MapOverlayHdr.mapEventFuncs[g_MapEventParam] == NULL) {
-        SH_DBG("[SS] MapEvent param=%d OOB/NULL — skip", g_MapEventParam);
+        SH_DBG("[SS] MapEvent param=%d OOB/NULL вЂ” skip", g_MapEventParam);
         Screen_BackgroundImgDraw(&g_ItemInspectionImg);
         return;
     }

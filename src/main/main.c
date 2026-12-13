@@ -109,7 +109,9 @@ int main(void)
     { extern FILE* g_ShDebugLog; if (g_ShDebugLog) { fprintf(g_ShDebugLog, "[BOOT0] pre Fs_QueueStartReadTim 2ZANKO_E\n"); fflush(g_ShDebugLog); } }
 #endif
     // Load `1ST/2ZANKO_E.TIM` ("There are violent and disturbing images...").
-#if VERSION_REGION_IS(NTSCJ)
+#ifdef SH_3DS_GAME
+    Fs_QueueStartReadTim(g_GameRegion==Region_JPN?FILE_1ST_2ZANKO80_TIM:FILE_1ST_2ZANKO_E_TIM,FS_BUFFER_0,&g_MainImg0);
+#elif VERSION_REGION_IS(NTSCJ)
     Fs_QueueStartReadTim(FILE_1ST_2ZANKO80_TIM, FS_BUFFER_0, &g_MainImg0);
 #else
     Fs_QueueStartReadTim(FILE_1ST_2ZANKO_E_TIM, FS_BUFFER_0, &g_MainImg0);
@@ -228,8 +230,13 @@ int main(void)
     }
 
     // Decrypt `BODYPROG` and `B_KONAMI` into place.
+#ifdef SH_3DS_GAME
+    extern void Game3ds_BootOverlays(void *,void *);
+    Game3ds_BootOverlays(g_OvlBodyprog,g_OvlDynamic);
+#else
     Fs_DecryptOverlay(g_OvlBodyprog, FS_BUFFER_0, Fs_GetFileSize(FILE_1ST_BODYPROG_BIN));
     Fs_DecryptOverlay(g_OvlDynamic, FS_BUFFER_1, Fs_GetFileSize(FILE_1ST_B_KONAMI_BIN));
+#endif
 
     // Load `1ST/FONT8NOC.TIM` (8x8 font atlas).
     Fs_QueueStartReadTim(FILE_1ST_FONT8NOC_TIM, FS_BUFFER_1, &g_MainImg1);

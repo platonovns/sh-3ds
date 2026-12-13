@@ -169,6 +169,107 @@ c=c.replace(needle,needle+'''
 ''')
 write('PsyX_SPUCore.cpp', c)
 
+def prepare_room_reverb():
+    # Keep upstream Process() intact for control and unsupported presets.
+    # Room uses fixed tap offsets and zero COMB3/4 gains. Constant folding,
+    # explicit symmetric pairs and unrolling remove the general filter loops.
+    h = read(audio+'PsyX_SPUReverb.h')
+    c = read(audio+'PsyX_SPUReverb.cpp')
+    a = h.index('    void Process(')
+    b = h.index(';', a)+1
+    methods = ''.join(h[a:b].replace('Process(', name+'(') for name in ('ProcessRoom', 'ProcessRoomLite', 'ProcessRoomGroup', 'ProcessRoomEight'))
+    h = h[:b]+'\n#define SH_SPU_ROOM_SPECIALIZATION 1\n'+methods+h[b:]
+    a = c.index('void Reverb::Process(')
+    b = c.index('\n} // namespace PsyX_SPUReverb', a)
+    room = c[a:b].replace('::Process(', '::ProcessRoom(')
+    room = room.replace('const Registers& r = m_regs;',
+        'constexpr auto& preset=kPresets[static_cast<int>(PresetId::Room)];\n    constexpr auto& r=preset.regs;')
+    room = room.replace('const uint32_t baseAddr = m_baseAddress;',
+                        'constexpr uint32_t baseAddr=(kSpuRamBytes-preset.workAreaBytes)/2;')
+    room = room.replace('        for (int ch = 0; ch < 2; ch++)',
+                        '        #pragma GCC unroll 2\n        for (int ch = 0; ch < 2; ch++)')
+    # Each pair sums two s16 values before multiplying. The absolute sum
+    # of the coefficients, including the center, fits in a signed word
+    # after multiplication by 32768. No reassociation crosses a shift.
+    checks = '\n'.join(f'static_assert(kFirCoeffs[{i}]==kFirCoeffs[{19-i}],"FIR symmetry");'
+                       for i in range(10))
+    lite = room.replace('::ProcessRoom(', '::ProcessRoomLite(')
+    for step, index in ((1,'i'),(2,'2 * i')):
+        original = ('            for (int i = 0; i < 20; i++)\n'
+                    f'                acc += kFirCoeffs[i] * static_cast<int32_t>(src[{index}]);')
+        assert room.count(original)==1, 'PsyCross reverb FIR changed'
+        pairs = '\n'.join(f'            acc += kFirCoeffs[{i}] * (src[{i*step}]+src[{(19-i)*step}]);'
+                          for i in range(10))
+        room = room.replace(original,pairs)
+        # Keep the original delay and centre tap. The wet signal uses a
+        # 4-point cubic midpoint with unity DC response. No changes to IIR,
+        # APF, work RAM addressing or the history used on mode transitions.
+        lite = lite.replace(original,
+            f'            acc = 1024*(9*(src[{9*step}]+src[{10*step}])-src[{8*step}]-src[{11*step}]);')
+    # Four mixer clocks per reflection update. Read a box-filtered wet
+    # input delayed by 20 clocks. Keep both PSX work slots for XA handoff.
+    group = lite[:lite.index('    const int16_t inL16')].replace('::ProcessRoomLite(', '::ProcessRoomGroup(')
+    group += '''
+    const unsigned pos=m_resamplePos;
+    const unsigned up=pos>>1;
+    const unsigned old=(pos-20u)&63u;
+    int32_t downsampled[2];
+    const int32_t input[2]={inputLeft,inputRight};
+    for(int ch=0;ch<2;ch++) {
+        downsampled[ch]=m_downsampleBuffer[ch][old];
+        for(unsigned j=0;j<4;j++) {
+            m_downsampleBuffer[ch][pos+j]=m_downsampleBuffer[ch][pos+j+64]=Truncate16(input[ch]);
+        }
+    }
+    const unsigned second=curAddr==0x3ffffu ? baseAddr : curAddr+1;
+'''
+    taps = lite[lite.index('        const uint16_t mSAME'):lite.index('        // --- Step 4:')]
+    taps = taps.replace('m_resamplePos >> 1', 'up')
+    taps = taps.replace('m_upsampleBuffer[ch][up] = newUp;',
+        'm_upsampleBuffer[ch][up] = newUp;\n            m_upsampleBuffer[ch][up+1]=m_upsampleBuffer[ch][up+33]=newUp;')
+    assert taps.count('ReverbWrite(')==4
+    for line in taps.splitlines():
+        if 'ReverbWrite(' in line:
+            taps=taps.replace(line,line+'\n'+line.replace('curAddr','second'))
+    group += taps + '''
+    m_currentAddress=second==0x3ffffu ? baseAddr : second+1;
+    m_resamplePos=(pos+4)&63;
+    for(int ch=0;ch<2;ch++) {
+        const int16_t* src=&m_upsampleBuffer[ch][(up-10u)&31u];
+        const int a=ApplyVolume(src[0],ch?m_vROUT:m_vLOUT);
+        const int b=ApplyVolume(src[2],ch?m_vROUT:m_vLOUT);
+        int32_t* dst=ch?outRight:outLeft;
+        dst[0]=a;dst[1]=(3*a+b)>>2;dst[2]=(a+b)>>1;dst[3]=(a+3*b)>>2;
+    }
+}
+'''
+    h = h.replace('#define SH_SPU_ROOM_SPECIALIZATION 1',
+                  '#define SH_SPU_ROOM_SPECIALIZATION 1\n#define SH_SPU_ROOM_GROUP 1\n    unsigned GroupPhase() const { return m_resamplePos; }')
+    h = h.replace('unsigned GroupPhase() const', 'unsigned GetCurrentAddress() const { return m_currentAddress; } unsigned GroupPhase() const')
+    # Eight clocks per reflection update. Every Room tap starts on an
+    # eight-byte boundary. Write four equal halfwords, retaining the RAM
+    # layout for a subsequent switch to XA or the exact preset.
+    eight = group.replace('::ProcessRoomGroup(', '::ProcessRoomEight(')
+    eight = eight.replace('j<4;', 'j<8;').replace('pos+4)', 'pos+8)')
+    eight = eight.replace('const unsigned second=curAddr==0x3ffffu ? baseAddr : curAddr+1;', '')
+    eight = eight.replace('second==0x3ffffu ? baseAddr : second+1', 'curAddr==0x3fffcu ? baseAddr : curAddr+4')
+    eight = eight.replace('m_upsampleBuffer[ch][up+1]=m_upsampleBuffer[ch][up+33]=newUp;',
+        'for(unsigned k=1;k<4;k++)m_upsampleBuffer[ch][up+k]=m_upsampleBuffer[ch][up+32+k]=newUp;')
+    # Table entries are a multiple of four halfwords. MemoryHalfwordIndex
+    # wraps inside an aligned work area. Never use this on unaligned handoff.
+    import re
+    eight, count = re.subn(r'ReverbWrite\(ram, curAddr, baseAddr, (\w+\[ch\]), Truncate16\((\w+)\)\);\s*ReverbWrite\(ram, second, [^;]+;',
+        r'{ const uint32_t w=uint16_t(Truncate16(\2))*0x10001u; uint8_t* dst=ram+2*MemoryHalfwordIndex(curAddr,baseAddr,\1<<2); std::memcpy(dst,&w,4);std::memcpy(dst+4,&w,4); }', eight)
+    assert count==4 and 'second,' not in eight
+    eight = eight.replace('up-10u','up-12u').replace('ApplyVolume(src[2]', 'ApplyVolume(src[4]')
+    eight = eight.replace('dst[0]=a;dst[1]=(3*a+b)>>2;dst[2]=(a+b)>>1;dst[3]=(a+3*b)>>2;',
+        'for(int j=0;j<8;j++)dst[j]=(8*a+j*(b-a))>>3;')
+    write('PsyX_SPUReverb.h', h)
+    write('PsyX_SPUReverb.cpp', c[:b]+'\n'+checks+'\n'+room+'\n'+lite+'\n'+group+'\n'+eight+c[b:])
+
+prepare_room_reverb()
+
+
 for name in ('smf_io.c','smf_main.c','smf_mid.c','smf_snd.c'):
     text = read('src/bodyprog/libsd/'+name)
     # Retain only the portable original driver, without desktop mods/threads.

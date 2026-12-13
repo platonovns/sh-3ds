@@ -4,73 +4,57 @@
 
 https://www.youtube.com/watch?v=DMqVBZ0_AkQ
 
-SH-3DS is a native port of the original **Silent Hill** for the New Nintendo
-3DS family. It runs the ported game code on the console; it is not PlayStation
-emulation. The aim is to preserve the original experience while offering
-optional 3DS-specific quality-of-life features.
+SH-3DS is a native port of the original **Silent Hill** for the Old and New Nintendo 3DS families. You need a compatible disc image from your own copy of the game.
 
-The game has been completed from beginning to end on real New Nintendo 3DS
-hardware with the Good+ ending. Other endings have not yet been personally
-tested. Old Nintendo 3DS systems are not a supported target.
+**[Download v0.9.5](https://github.com/platonovns/sh-3ds/releases/tag/sh-3ds-v0.9.5)** · [What's changed](3ds_port/releases/SH-3DS-v0.9.5.md)
 
-Features include 400 × 240 widescreen rendering, a lower-screen map with the
-player's position, Tank, Modern and Hybrid control modes, C-Stick camera look,
-an optional HUD and HP notification LED, automatic lower-screen management,
-map brightness and inversion, quick reload, original FMV and in-engine cutscenes,
-XA dialogue/audio, and save/load support. Gameplay pacing can be set to 30 or
-60 FPS; the current 60 FPS option is synchronized to the display, not an
-unlimited frame-rate mode.
+## Choose a build
 
-## Game image and installation
+Both downloads detect the console automatically. Pick one installation method.
 
-The supported and tested game version is **Silent Hill — NTSC-U (USA),
-SLUS-00707 v1.1**. Provide a game image from your own legally obtained copy.
-Place the raw single-track MODE2/2352 image and its CUE on the SD card at:
+| File | Installation |
+| --- | --- |
+| [SH-3DS-v0.9.5.3dsx](https://github.com/platonovns/sh-3ds/releases/download/sh-3ds-v0.9.5/SH-3DS-v0.9.5.3dsx) | Copy to the SD card's `3ds` folder and launch with the Homebrew Launcher. |
+| [SH-3DS-v0.9.5.cia](https://github.com/platonovns/sh-3ds/releases/download/sh-3ds-v0.9.5/SH-3DS-v0.9.5.cia) | Install on a system with custom firmware for a HOME Menu icon. This version keeps the previous Title ID. |
+
+**Updating from v0.9.1.1?** Back up `sdmc:/3ds/silenthill/` first. Replace your old 3DSX or install the new CIA. Keep your disc files, settings and virtual memory cards in place. If you have used a test build, remove any diagnostic input or benchmark markers you created.
+
+## Prepare the game files
+
+Place one matching BIN/CUE pair in `sdmc:/3ds/silenthill/`. Use a raw single-track MODE2/2352 image. You can keep the original filenames if they share the same base name and the CUE references the correct BIN. The legacy names take priority.
 
 ```text
 sdmc:/3ds/silenthill/sh1.bin
 sdmc:/3ds/silenthill/sh1.cue
 ```
 
-Place the built `.3dsx` in the SD card's `3ds` directory and run it through
-the Homebrew Launcher, or install a separately packaged CIA. The image is a
-runtime requirement; it is not supplied here. Virtual card 1 is saved as
-`sdmc:/3ds/silenthill/memcard.mcr`; cards 2–8 use `memcard2.mcr` through
-`memcard8.mcr` in the same directory.
+| Disc region | Recognized revisions | Virtual card 1 |
+| --- | --- | --- |
+| USA | 1.0, 1.1 | `memcard.mcr` |
+| Europe | 1.0 | `memcard-pal-1.mcr` |
+| Japan | 1.0, 1.1, 1.2 and their three FIX variants | `memcard-jpn-1.mcr` |
 
-## Controls and settings
+Each region has eight virtual cards. Revisions within a region share the same bank. US cards 2–8 retain their existing names, from `memcard2.mcr` through `memcard8.mcr`. The European disc offers English, German, French, Spanish and Italian.
 
-Press START to open the lower-screen pause menu. The D-pad selects and changes
-items; B confirms an action, and A or START resumes. Settings are saved to
-`sdmc:/3ds/silenthill/native_settings.cfg`, with a backup alongside it. Existing
-saved preferences can override the compiled defaults.
+## Playing on Old and New 3DS
 
-| Menu entry | Available values and purpose |
-| --- | --- |
-| Gameplay | 30 or 60 FPS gameplay pacing. Menus retain their own cadence. |
-| Controls | Tank (classic), Modern, or Hybrid. Hybrid uses the Circle Pad for modern movement and the D-pad for tank movement. |
-| Counter | Off, FPS, Frame time, or FPS + Frame time. |
-| Text | White, Black, White + outline, or Black 70%. |
-| Map bright | 10–100%, in 10% steps. |
-| Memory Card | Select one of eight virtual cards. |
-| HP indicator | OFF, LED, or SQUARE on the lower display. The square is drawn only when the HUD is enabled. |
-| HUD | CURRENT ammunition, CURRENT + RESERVE ammunition, or OFF. |
-| Map | ON or OFF. |
-| Lower auto | Automatically manage the lower-screen backlight. |
-| Map invert | Toggle map inversion. |
+| Feature | Old 3DS family | New 3DS family |
+| --- | --- | --- |
+| View | Original camera, 2D | Original, TPS, over-the-shoulder (OTS), First Person |
+| Stereo | Off | Use the 3D slider on systems with a 3D display |
+| Map shortcuts | START + D-pad | SELECT + D-pad |
+| Gameplay frame limit | 30 or 60 FPS | 30, 60 or Unlocked |
 
-The menu also provides Resume, Exit to Title, Quit application and Diagnostics.
-During eligible gameplay, hold SELECT and press **Up/Down** to raise/lower map
-brightness, **Left** to toggle the map, or **Right** to toggle inversion. A
-plain SELECT opens the original map. The C-Stick looks around while free
-movement and camera control are available; it does not replace authored camera
-behavior during cutscenes or other restricted states. Press **ZR + Y** for
-quick reload when the equipped firearm and player state allow it.
+Start with **30 FPS** on Old 3DS. Performance varies by scene and model. The frame limit does not guarantee a sustained frame rate. A previous version was completed on real New 3DS hardware with the Good+ ending. Testing of v0.9.5 covers selected scenes and routes in Azahar. Full playthroughs of this release on both hardware families remain unconfirmed.
 
-The included settings are a starting point; adjust them to taste. A suggested
-configuration is Hybrid, Map ON, HUD OFF, HP indicator LED, Lower auto ON,
-Map invert OFF, Map bright 100%, and Gameplay 60 FPS. The current source's
-fresh default for map brightness is 40%, so change it if you prefer 100%.
+- **START** opens the pause menu. Use the D-pad to select and change items, **B** to confirm and **A** or **START** to resume. **SELECT** opens the original map.
+- Hold the map shortcut modifier and use **Up/Down** for brightness, **Left** for map visibility or **Right** for inversion.
+- **Controls** offers Tank, Modern and Hybrid. Hybrid uses camera-relative movement on the Circle Pad and tank controls on the D-pad. Run modes include Classic, Always run, Toggle run and Analog run.
+- On New 3DS, use the C-stick to look around. Each camera remembers its own bindings and movement preferences. **Reticle** defaults to Aim only, with Always and Off available in the alternate views.
+- Open **Options → 3DS Options → Text options** to preview dialogue and interaction text in an Alchemilla room. Set the outline and frame separately for each style, adjust depth in stereo or switch cutscene subtitles off.
+- The lower screen also provides map and status displays. Pause settings include the HUD, HP indicator, frame counter, audio mode, lower-screen backlight and virtual card selection.
+
+Settings are stored in `native_settings.cfg`, `game_options.dat` and `controls.dat` in the game folder. Older profiles are migrated when loaded.
 
 ## Building from source
 
@@ -116,7 +100,7 @@ python3 cia/package.py \
   --output build/cia
 ```
 
-The script writes `SH-3DS-v0.9.1.cia`, `SH-3DS.smdh` and `SH-3DS.bnr` under
+The script writes `SH-3DS-v0.9.5.cia`, `SH-3DS.smdh` and `SH-3DS.bnr` under
 the output directory. No separate image or audio conversion tool is needed for
 the supplied inputs: bannertool converts the PNG and WAV while packaging. The
 pre-converted CGFX is retained as the known-working input; an editable source

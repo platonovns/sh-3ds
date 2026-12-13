@@ -4,6 +4,9 @@
 #include <psyq/libpad.h>
 #include <psyq/strings.h>
 
+#ifdef SH_3DS_PORT
+#include "stereo_depth.h"
+#endif
 #include "bodyprog/bodyprog.h"
 #include "bodyprog/gfx/map_effects.h"
 #include "bodyprog/memcard.h"
@@ -269,6 +272,9 @@ void func_8003E740(void) // 0x8003E740
         poly->v2 = 63;
         poly->v3 = 63;
 
+#ifdef SH_3DS_PORT
+        stereo_sprite(poly,temp_s6);
+#endif
         AddPrim(&g_OrderingTable0[g_ActiveBufferIdx].org[var_s5], poly);
         GsOUT_PACKET_P = (PACKET*)poly + sizeof(POLY_FT4);
     }

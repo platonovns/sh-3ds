@@ -27,7 +27,11 @@ void GameFs_TitleGfxSeek(void) // 0x80032BD0
     }
 #endif
 #if VERSION_REGION_IS(NTSC)
+#ifdef SH_3DS_GAME
+    Fs_QueueStartSeek(g_GameRegion==Region_JPN?FILE_TIM_TITLE_TIM:FILE_TIM_TITLE_E_TIM);
+#else
     Fs_QueueStartSeek(FILE_TIM_TITLE_E_TIM);
+#endif
 #elif VERSION_REGION_IS(NTSCJ)
     Fs_QueueStartSeek(FILE_TIM_TITLE_TIM);
 #endif
@@ -52,7 +56,12 @@ void GameFs_TitleGfxLoad(void) // 0x80032BF0
     }
 #else
 #if VERSION_REGION_IS(NTSC)
+#ifdef SH_3DS_GAME
+    Fs_QueueStartReadTim(g_GameRegion==Region_JPN?FILE_TIM_TITLE_TIM:FILE_TIM_TITLE_E_TIM,FS_BUFFER_3,&g_TitleImg);
+    if (g_GameRegion==Region_EUR) Fs_QueueStartReadTim(FILE_1ST_FONT16_TIM, FS_BUFFER_1, &g_Font16AtlasImg);
+#else
     Fs_QueueStartReadTim(FILE_TIM_TITLE_E_TIM, FS_BUFFER_3, &g_TitleImg);
+#endif
 #elif VERSION_REGION_IS(NTSCJ)
     Fs_QueueStartReadTim(FILE_TIM_TITLE_TIM, FS_BUFFER_3, &g_TitleImg);
 #endif

@@ -93,8 +93,10 @@ static int marks_changed(int idx)
     if(marks_valid && !memcmp(bits,mark_bits,sizeof(bits)))return 0;
     memcpy(mark_bits,bits,sizeof(bits));marks_valid=1;return 1;
 }
+static unsigned revision;
 static void marks_build(int idx)
 {
+    ++revision;
     memcpy(composite,base,sizeof(base));
     const s_800AEDBC *t=&D_800AEDBC[idx];
     if(mark_img.p && t->ptr_0 && t->ptr_4) {
@@ -155,7 +157,12 @@ void Game3ds_LowerCounter(uint16_t *p,const char *text)
     for(unsigned i=0;text[i] && i<30;i++) {
         char c=text[i];unsigned bits=0;
         if(c>='0' && c<='9')bits=glyphs[c-'0'];
-        else switch(c) {case 'F':bits=0x79e4;break;case 'P':bits=0x7be4;break;
+        else switch(c) {
+            case 'A':bits=0x7bed;break;case 'B':bits=0x6bae;break;
+            case 'V':bits=0x5b6a;break;case 'E':bits=0x79a7;break;
+            case 'C':bits=0x7927;break;case 'D':bits=0x6b6e;break;case 'R':bits=0x7bad;break;
+            case 'O':bits=0x7b6f;break;case '/':bits=0x1294;break;
+            case 'F':bits=0x79e4;break;case 'P':bits=0x7be4;break;
             case 'S':bits=0x79cf;break;case 'M':bits=0x5fed;break;
             case '.':bits=0x0002;break;case ':':bits=0x0410;break;}
         for(unsigned pass=0;pass<(game_text_style==2?2u:1u);pass++)
@@ -202,23 +209,40 @@ static void hud(uint16_t *p)
             for(int sy=0;sy<2;sy++)for(int sx=0;sx<2;sx++)text_pixel(p,x+i*7+xx*2+sx,3+yy*2+sy);
     }
 }
-int Game3ds_LowerDraw(uint16_t *pixels)
+// Cache only presentation. Keep map loading, event tests and marker
+// projection live, even when the previous LCD image can stay on screen.
+int Game3ds_LowerChanged(uint16_t *pixels,const char *label,int force)
 {
     if(!pixels)return 0;
-    if(!game_map_enabled) {memset(pixels,0,sizeof(base));hud(pixels);return 1;}
-    int idx=g_SavegamePtr->paperMapIdx;
-    int owned=idx>0 && idx<24 && HAS_MAP(idx);
-    if(owned)map_load(idx);else {idle=0;}
-    if(owned && loaded==idx) {
-        if(marks_changed(idx) || (composite_brightness!=game_lower_brightness || composite_invert!=game_map_invert))marks_build(idx);
-        memcpy(pixels,composite,sizeof(composite));
-        g_PcMapQueryOnly=1;g_PcMapQueryAngle=g_SysWork.playerWork.player.rotation.vy;
-        func_80067914(idx,0,0,Q12(1.0f));g_PcMapQueryOnly=0;
-        if(g_3dsMapQueryValid)marker(pixels);
-    } else if(owned && loaded>=0) {
-        if((composite_brightness!=game_lower_brightness || composite_invert!=game_map_invert))marks_build(loaded);
-        memcpy(pixels,composite,sizeof(composite));
+    int valid=0,show=0;
+    if(game_map_enabled) {
+        int idx=g_SavegamePtr->paperMapIdx;
+        int owned=idx>0 && idx<24 && HAS_MAP(idx);
+        if(owned)map_load(idx);else idle=0;
+        show=owned && loaded>=0;
+        if(show && ((loaded==idx && marks_changed(idx)) ||
+                    composite_brightness!=game_lower_brightness || composite_invert!=game_map_invert))
+            marks_build(loaded);
+        if(owned && loaded==idx) {
+            g_PcMapQueryOnly=1;g_PcMapQueryAngle=g_SysWork.playerWork.player.rotation.vy;
+            func_80067914(idx,0,0,Q12(1.0f));g_PcMapQueryOnly=0;
+            valid=g_3dsMapQueryValid;
+        }
     }
+    unsigned key[]={show?revision:0,show,valid,valid?g_3dsMapQueryX:0,valid?g_3dsMapQueryZ:0,
+        valid?g_PcMapQueryAngle:0,game_text_style,game_lower_brightness,game_hp_indicator,game_ammo_display,
+        Game3ds_CanPause(),g_Player_DisableControl,g_SysWork.playerWork.player.model.charaId,
+        !!g_WorldGfxWork.registeredCharaModels[Chara_Harry],g_SysWork.playerWork.player.health,
+        g_Inventory_EquippedItem,g_SysWork.playerCombat.currentWeaponAmmo,g_SysWork.playerCombat.totalWeaponAmmo};
+    static unsigned prior[sizeof(key)/sizeof(unsigned)],age;
+    static char last[40];
+    if(!force && age && age<60 && !memcmp(prior,key,sizeof(key)) && !strcmp(label,last)) {
+        ++age;return 0;
+    }
+    memcpy(prior,key,sizeof(key));snprintf(last,sizeof(last),"%s",label);age=1;
+    if(show)memcpy(pixels,composite,sizeof(composite));
     else memset(pixels,0,sizeof(base));
+    if(valid)marker(pixels);
     hud(pixels);return 1;
 }
+int Game3ds_LowerDraw(uint16_t *pixels){return Game3ds_LowerChanged(pixels,"",1);}

@@ -45,7 +45,7 @@ void TwinfeelerAnimInfos_Init(void);
 void FloatstingerAnimInfos_Init(void);
 void HangedScratcherAnimInfos_Init(void);
 PsxVram *game3ds_canonical;
-/* The native disc gate accepts the retail USA data set. */
+/* Set by stage4_fs_game_open before the retail main loop. */
 e_GameRegion g_GameRegion=Region_USA;
 void game3ds_run(Stage4FsResult *result, PsxVram *vram)
 {

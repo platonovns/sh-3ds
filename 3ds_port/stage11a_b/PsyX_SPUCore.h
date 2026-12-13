@@ -521,6 +521,11 @@ private:
     void BeginHighRateLogicalFrame();
     void RenderHighRateSubframe(double* left, double* right);
     static double ApplyClip(double value, ClipMode mode);
+    struct Bus { int32_t l,r,wetL,wetR; };
+#ifdef SH_STAGE11A_TRACEFIX
+    template<int stride>
+    uint32_t MixSteadyBus(Bus* bus, int frames, uint32_t skip, unsigned limit, bool packed, bool seeded, unsigned *varyingCount=nullptr);
+#endif
     void StepAdsr(SPUVoiceState& v);
 
     // Steps a per-voice or master Left/Right Sweep volume envelope by one

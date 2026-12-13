@@ -1036,7 +1036,7 @@ static void MainMenu_DifficultyTextDraw(s32 idx) // 0x8003B678
     }
 }
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
 #include "main/fileinfo.h"                    /* g_GameRegion */
 #include "bodyprog/screen/background_draw.h"  /* g_Screen_BackgroundImgGamma */
 
@@ -1064,7 +1064,9 @@ static void Pc_TitleLogoDrawEur(void)
     PACKET*   packet = GsOUT_PACKET_P;
     s32       i;
 
+#ifndef SH_3DS_GAME
     g_Pc2dBackgroundActive = 2; /* keep the black clear (no fog-color override) */
+#endif
 
     for (i = 0; i < 4; i++)
     {
@@ -1100,7 +1102,10 @@ static void MainMenu_BackgroundDraw(void) // 0x8003B758
         func_8003BCF4();
     }
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_3DS_GAME)
+    if (g_GameRegion == Region_EUR) Pc_TitleLogoDrawEur();
+    else
+#elif defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     if (Pc_TitleUsesPalLogo())
     {
         Pc_TitleLogoDrawEur();

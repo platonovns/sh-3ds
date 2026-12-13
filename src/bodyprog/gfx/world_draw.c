@@ -1,6 +1,8 @@
 #include "game.h"
 #ifdef SH_3DS_GAME
 #include "game3ds.h"
+#include "game_profile.h"
+#include "game_controls.h"
 #endif
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
 #include "pc_pick.h"
@@ -10,7 +12,7 @@
 #include "pc_big_lm.h"
 #include "pc_playas.h"
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
-#include "main/fileinfo.h" /* g_GameRegion — PAL BG_ETC material-UV relocation */
+#include "main/fileinfo.h" /* g_GameRegion вЂ” PAL BG_ETC material-UV relocation */
 #endif
 #endif
 
@@ -93,12 +95,12 @@ void func_8003BED0(void) // 0x8003BED0
     IMAGE_ETC.v = (g_GameRegion == Region_EUR) ? 64 : 192;
 
     /* PAL relocates the TIM00 common-item CLUT to the bottom-right VRAM margin
-     * (928,480) — the same retarget font_region.c applies to
+     * (928,480) вЂ” the same retarget font_region.c applies to
      * g_FirstAidKitItemTextureImg, which is the desc GameFs_Tim00TIMLoad uploads
      * the TIM00 palette with. This world-prop material binding hardcodes the US
      * home (176,0); without matching the retarget, every common-item world prop
      * (DRINK/AIDKIT/BULLET) samples an empty palette on EUR and renders
-     * invisible — while the pickup/inventory previews (which use the retargeted
+     * invisible вЂ” while the pickup/inventory previews (which use the retargeted
      * desc directly) look fine. Not needed for JAP/US (CLUT stays at 176,0). */
     if (g_GameRegion == Region_EUR)
     {
@@ -260,7 +262,7 @@ void Ipd_PlayerChunkInit(s_MapOverlayHdr* mapHdr, s32 playerPosX, s32 playerPosZ
      * slots the hospital cycled rooms through the same slots every
      * door/cell crossing: the +-2 draw window then showed stale
      * residents (other rooms/floors) while the player's own cell was
-     * still mid-load — floating neighbor rooms, void where the current
+     * still mid-load вЂ” floating neighbor rooms, void where the current
      * room should be, popping floor patches, and no collision for
      * visible-but-unloaded neighbors. */
     if (flags & MapFlag_Interior) {
@@ -517,6 +519,10 @@ void Gfx_InGameDraw(bool arg0) // 0x8003C878
     }
 #endif
 
+#ifdef SH_3DS_GAME
+    extern void room_ipd_begin(void);
+    room_ipd_begin();
+#endif
     Ipd_ChunkCheckDraw(&g_OrderingTable0[g_ActiveBufferIdx], arg0);
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     /* Bullet-hole decals ride the world OT here so GsWSMATRIX matches the
@@ -602,7 +608,7 @@ void WorldGfx_ObjectAdd(s_WorldObjectModel* model, const VECTOR3* pos, const SVE
                 {
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
                     /* Once per distinct name per session (used to fire every
-                     * frame — thousands of lines/min in the streets/school).
+                     * frame вЂ” thousands of lines/min in the streets/school).
                      * Kept as a one-shot because it found the chunks[4]-cap
                      * bug (vanishing papers/GOLD_HID); note itemLmMagic '0'
                      * (0x30) is the VALID LM magic, not an error. */
@@ -795,7 +801,7 @@ void func_8003CC7C(s_WorldObjectModel* model, MATRIX* viewMat, MATRIX* worldMat)
             if (!_dup && s_seenCount < 8)
             {
                 memcpy(s_seen[s_seenCount++], model->metadata.name.str, 8);
-                SH_DBG("[WOBJ-TEX] '%.8s' lmIdx=%d chunk textured=YES (drawn) — garbage here = wrong page",
+                SH_DBG("[WOBJ-TEX] '%.8s' lmIdx=%d chunk textured=YES (drawn) вЂ” garbage here = wrong page",
                        model->metadata.name.str, (int)lmIdx);
             }
         }
@@ -1132,7 +1138,7 @@ void WorldGfx_HeldItemDraw(void) // 0x8003D058
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
             /* Play-as: knife/hammer/axe/handgun/rifle/shotgun PLMs are
              * textured from HERO.TIM, but Harry's VRAM parcel now holds the
-             * skin's sheet — bake against the virtual-slot copy instead.
+             * skin's sheet вЂ” bake against the virtual-slot copy instead.
              * Patched here (not at HeldItemSet) so it holds no matter which
              * load path filled the desc. */
             if (heldItem->textureName != NULL && strcmp(heldItem->textureName, "HERO") == 0)
@@ -1188,7 +1194,7 @@ void WorldGfx_HarryCharaLoad(void) // 0x8003D160
     harryLmHdr = (s_LmHeader*)Pc_PlayAs_PlayerLmRedirect(CHARA_FILE_INFOS[Chara_Harry].modelFileIdx, harryLmHdr);
     /* ...and a non-HERO player TIM must never land in the HERO-sized VRAM parcel:
      * it overruns onto the chara CLUT shelf below it. Mutating `image` here
-     * covers both the upload and the material bake — they share this desc. */
+     * covers both the upload and the material bake вЂ” they share this desc. */
     Pc_PlayAs_PlayerImageDesc(&image);
 #endif
     Fs_QueueStartRead(CHARA_FILE_INFOS[Chara_Harry].modelFileIdx, harryLmHdr);
@@ -1514,7 +1520,7 @@ s32 WorldGfx_CharaModelLoad(e_CharaId charaId, s32 modelIdx, s_LmHeader* lmHdr, 
 
     // Load model and texture files.
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
-    /* Keyed by the CURRENT modelFileIdx — CHARA_FILE_INFOS rows are retargeted
+    /* Keyed by the CURRENT modelFileIdx вЂ” CHARA_FILE_INFOS rows are retargeted
      * at runtime (PAL/JPN Mumbler swap, pool beta retargets), so charaId is not
      * a stable key. Substitutes regardless of the incoming lmHdr: the slot-reuse
      * path above can hand a previous chara's redirected buffer to a new chara. */
@@ -1638,7 +1644,7 @@ void func_8003DA9C(e_CharaId charaId, GsCOORDINATE2* boneCoords, s32 arg2, q3_12
     {
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         /* Harry's held item/weapon is a separate model from his skeleton (drawn
-         * further below), so it needs its own no-cast flag — otherwise his gun/
+         * further below), so it needs its own no-cast flag вЂ” otherwise his gun/
          * pipe/flashlight throws a flashlight shadow even though his body doesn't. */
         { extern int g_PsyX_NoShadowCast; g_PsyX_NoShadowCast = 1; }
 #endif
@@ -1696,7 +1702,7 @@ void func_8003DA9C(e_CharaId charaId, GsCOORDINATE2* boneCoords, s32 arg2, q3_12
       /* Hide Harry's head only during interactive FPS gameplay. Cutscenes (a
        * GameState_InGame substate, flagged by sysFlags/border) and load screens
        * (separate GameStates) use scripted cameras that frame him normally, so
-       * keep his head there — a headless Harry in those looks wrong.
+       * keep his head there вЂ” a headless Harry in those looks wrong.
        *
        * SysState_Gameplay gate: on room entry the state passes through
        * event/load substates that DRAW the world with the game's own
@@ -1704,10 +1710,10 @@ void func_8003DA9C(e_CharaId charaId, GsCOORDINATE2* boneCoords, s32 arg2, q3_12
        * The FPS eye override (Pc_TpsCamera_Apply) only runs in the Gameplay
        * state, so only there is the view actually through Harry's eyes. Gating
        * on Gameplay keeps his head until the player is in full control at the
-       * FPS spot — no more headless Harry during the room-entry camera zoom.
+       * FPS spot вЂ” no more headless Harry during the room-entry camera zoom.
        *
        * g_PcFpsSwingHeadShow: while the melee arm-clearance dolly has pulled
-       * the camera back behind the head, draw the head — the pulled swing
+       * the camera back behind the head, draw the head вЂ” the pulled swing
        * reads as a brief third-person beat instead of a headless body. */
       /* _atEye: the SysState_Gameplay gate flips before the game's room-entry
        * camera ease finishes, so the view can still be GLIDING toward the eye
@@ -1719,7 +1725,7 @@ void func_8003DA9C(e_CharaId charaId, GsCOORDINATE2* boneCoords, s32 arg2, q3_12
         vwGetViewPosition(&_vp);
         /* Compare against the live HEAD BONE, not g_PcFpsEyePos: the eye
          * global is written only while the FPS override runs and holds the
-         * PREVIOUS room's value during the entry glide — often within
+         * PREVIOUS room's value during the entry glide вЂ” often within
          * tolerance of the new spawn, so the head hid anyway. The bone is
          * always current. */
         vcMakeHeroHeadPos(&_hp);
@@ -1733,7 +1739,7 @@ void func_8003DA9C(e_CharaId charaId, GsCOORDINATE2* boneCoords, s32 arg2, q3_12
           && g_SysWork.sysState == SysState_Gameplay
           && !(g_SysWork.sysFlags & SysFlag_CutsceneActive)
           && g_SysWork.cutsceneBorderState == CutsceneBorderState_None); }
-    /* Harry doesn't cast a flashlight shadow — his own body between the light and
+    /* Harry doesn't cast a flashlight shadow вЂ” his own body between the light and
      * the scene looked odd. Flag his skeleton verts as non-casters for the depth
      * pre-pass (monsters still cast). Set here (build time) so the GTE captures it
      * per-vertex; cleared right after. */
@@ -1746,17 +1752,26 @@ void func_8003DA9C(e_CharaId charaId, GsCOORDINATE2* boneCoords, s32 arg2, q3_12
      * lit and standing there forever. Rides the view-space FIFO per vertex. */
     { extern float g_PsyX_CharaFade; g_PsyX_CharaFade = (float)timer / 4096.0f; }
     /* [CHARAPRIM]: the draw chain below (func_80057090 -> func_8005AC50) only ever
-     * sees a model header, never a chara, so the probe's subject is stamped here —
+     * sees a model header, never a chara, so the probe's subject is stamped here вЂ”
      * the one place both are in scope. */
     { extern int g_PcCharaPrimProbe, g_PcCharaPrimProbeActive;
       g_PcCharaPrimProbeActive = (g_PcCharaPrimProbe != 0 && charaId == g_PcCharaPrimProbe); }
 #endif
 #ifdef SH_3DS_GAME
+#ifdef SH_PLAYTEST
+    uint64_t drawStart=game_prof_begin();
+#endif
+    extern int g_3dsHideHarryFpsHead;
+    g_3dsHideHarryFpsHead=(charaId==Chara_Harry && Game3ds_FirstPersonHeadHidden());
     uintptr_t nativePacketStart=(uintptr_t)GsOUT_PACKET_P;
 #endif
     func_80045534(&g_WorldGfxWork.registeredCharaModels[charaId]->skeleton, &g_OrderingTable0[g_ActiveBufferIdx], arg2,
                   boneCoords, Q8_TO_Q12(CHARA_FILE_INFOS[charaId].field_6), ret, CHARA_FILE_INFOS[charaId].field_8);
 #ifdef SH_3DS_GAME
+#ifdef SH_PLAYTEST
+    ab_add(charaId==Chara_Harry?AB_HERO_DRAW:AB_NPC_DRAW,drawStart);
+#endif
+    g_3dsHideHarryFpsHead=0;
     game3ds_model_observe(charaId,(uintptr_t)GsOUT_PACKET_P-nativePacketStart,timer);
 #endif
 
@@ -1792,7 +1807,7 @@ void WorldGfx_HeldItemAttach(e_CharaId charaId, s32 arg1) // 0x8003DD80
     model = g_WorldGfxWork.registeredCharaModels[charaId];
 
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
-    /* Model may not be loaded yet (async CD read pending). Skip attachment — it
+    /* Model may not be loaded yet (async CD read pending). Skip attachment вЂ” it
      * will be re-invoked once the model is resident. */
     if (model == NULL) return;
 #endif
@@ -1802,7 +1817,7 @@ void WorldGfx_HeldItemAttach(e_CharaId charaId, s32 arg1) // 0x8003DD80
         case Chara_Harry:
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
             /* func_8003DE60's hand-variant lists are hard-coded HERO part
-             * indices — on a play-as skin every equip would hide/show the
+             * indices вЂ” on a play-as skin every equip would hide/show the
              * wrong meshes. Re-assert the skin's own table instead. */
             if (Pc_PlayAs_SuppressHarryHandVariants())
             {

@@ -168,6 +168,8 @@ s32 Gfx_MapMsg_Draw(s32 mapMsgIdx) // 0x800365B8
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
             Pc_MapMsgPageReset();
             Pc_MsgVoice_OnPage(mapMsgIdx);
+#elif defined(SH_3DS_GAME)
+            Pc_MapMsgPageReset();
 #endif
             stateMachineIdx0                 = 0;
             stateMachineIdx1                 = 0;
@@ -532,6 +534,9 @@ s32 Gfx_MapMsg_Draw(s32 mapMsgIdx) // 0x800365B8
                         g_MapMsg_CurrentIdx++;
                         Pc_MsgVoice_OnPage(g_MapMsg_CurrentIdx);
                     }
+#elif defined(SH_3DS_GAME)
+                    if (Pc_MapMsgPagePending()) Pc_MapMsgPageAdvance();
+                    else g_MapMsg_CurrentIdx++;
 #else
                     g_MapMsg_CurrentIdx++;
 #endif

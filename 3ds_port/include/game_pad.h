@@ -1,6 +1,15 @@
 #ifndef SH_GAME_PAD_H
 #define SH_GAME_PAD_H
 #include <stdint.h>
+/* Old hardware has no built-in ZR. Use R for the original aiming
+ * layout, without rewriting either the saved preset or custom bindings.
+ * Do this after L+R reporting, before both locomotion and PSX input. */
+static inline uint32_t game_pad_profile(uint32_t keys,unsigned is_new,unsigned default_shoulders)
+{
+    const uint32_t r=1u<<8,zr=1u<<15;
+    if(is_new || !default_shoulders)return keys;
+    return (keys&~(r|zr)) | ((keys&r)<<7) | ((keys&zr)>>7);
+}
 /* libctru HID bits -> original PSX digital pad bits. Circle Pad is a digital
  * D-pad alternative with libctru's threshold; no camera-relative remapping. */
 static inline uint16_t game_pad_buttons(uint32_t keys)

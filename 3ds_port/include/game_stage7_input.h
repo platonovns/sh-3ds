@@ -41,7 +41,7 @@ static uint32_t game_stage7_input_pad(int32_t x,int32_t z,int32_t yaw,unsigned s
             Game3ds_ClassicView(classic);return 0;
         }
         if(has_command && !strcmp(command,"FPS")) {
-            unsigned fps;int valid=fscanf(f,"%u",&fps)==1 && (fps==30 || fps==60);
+            unsigned fps;int valid=fscanf(f,"%u",&fps)==1 && (fps==30 || fps==60 || !fps);
             fclose(f);remove("sdmc:/3ds/silenthill/stage7_pad.txt");
             if(!valid)game3ds_halt(456,"Stage 8 FPS mode",0);
             Game3ds_FpsLimit(fps);return 0;
@@ -58,7 +58,7 @@ static uint32_t game_stage7_input_pad(int32_t x,int32_t z,int32_t yaw,unsigned s
         stage7_pad_row=stage7_pad_count=0;
         unsigned keys,ticks;int n;
         while((n=fscanf(f,"%u %u",&keys,&ticks))==2) {
-            if(stage7_pad_count==32 || !ticks || ticks>600 || (keys&~0xcfff)) {
+            if(stage7_pad_count==32 || !ticks || ticks>600 || (keys&~0x0f00cfff)) {
                 fclose(f);game3ds_halt(456,"Stage 7 pad itinerary bounds",stage7_pad_count);
             }
             stage7_pad_rows[stage7_pad_count].keys=keys;stage7_pad_rows[stage7_pad_count++].ticks=ticks;

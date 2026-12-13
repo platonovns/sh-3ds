@@ -154,7 +154,7 @@ static void (*g_GameStateUpdateFuncs[])(void) = {
     GameState_MovieIntro_Update, GameState_MainMenu_Update, GameState_LoadSavegameScreen_Update,
     GameState_MovieOpening_Update, GameState_LoadMapScreen_Update, GameState_InGame_Update,
     GameState_MapEvent_Update, GameState_ExitMovie_Update, GameState_ItemScreens_Update, GameState_PaperMapScreen_Update,
-    GameState_LoadSavegameScreen_Update, NULL, NULL, GameState_LoadStatusScreen_Update, GameState_LoadMapScreen_Update, GameState_Unk15_Update
+    GameState_LoadSavegameScreen_Update, NULL, GameState_Options_Update, GameState_LoadStatusScreen_Update, GameState_LoadMapScreen_Update, GameState_Unk15_Update
 #else
     GameState_Boot_Update,
     GameState_KonamiLogo_Update,
@@ -2045,6 +2045,7 @@ void GameState_Boot_Update(void) // 0x80032D1C
                     /* Normally called by b_konami.c; must happen before MainMenu */
                     Settings_RestoreDefaults();
 #ifdef SH_3DS_GAME
+                    Game3ds_OriginalOptionsLoad();
                     /* The retail USA boot enters the C1/C2 intro before the
                      * title; the native movie state is resident on 3DS. */
                     g_GameWork.gameState = GameState_MovieIntro;
@@ -3008,16 +3009,49 @@ void MainLoop(void) // 0x80032EE0
                 /* Same <=60 Hz pacing branch as PC fps_cap: only gameplay
                  * overrides the original interval. Menus retain their cadence. */
                 const s32 effectiveMin=g_GameWork.gameState==GameState_InGame ?
-                    60/game3ds_fps_limit() : g_IntervalVBlanks;
-                while (g_VBlanks < effectiveMin)
+                    (game3ds_fps_limit()==30?2:game3ds_fps_limit()==60?1:0) : g_IntervalVBlanks;
+                // System ticks and the display interrupt do not share a phase.
+                // At the 30 Hz cap a "zero" count can mean that almost a full
+                // refresh was spent working. Recheck after each real wakeup.
+                extern int game3ds_old_30_active(void);
+                static u32 anchor;
+                static int anchored;
+                const int pace = game3ds_old_30_active() && g_GameWork.gameState == GameState_InGame &&
+                                 ScreenFade_IsNone() && !(g_SysWork.sysFlags & SysFlag_CutsceneActive);
+                if (pace && anchored)
+                {
+                    u32 now = game3ds_q12_clock();
+                    for (int waited = 0; old_pair_wait(now - anchor, waited); ++waited)
+                    {
+                        VSync(SyncMode_Wait);
+                        now = game3ds_q12_clock();
+                    }
+                    // Preserve the original gameplay minimum for input,
+                    // camera and spawning. Only the next poll's origin
+                    // follows the actual clock at the end of the wait.
+                    if (g_VBlanks < effectiveMin) g_VBlanks = effectiveMin;
+                    g_PrevVBlanks = VSync(SyncMode_Count);
+                    anchor = now;
+                }
+                else
+                {
+                    anchored = pace;
+                    while (g_VBlanks < effectiveMin)
+                    {
+                        VSync(SyncMode_Wait);
+                        g_VBlanks++;
+                        g_PrevVBlanks++;
+                    }
+                    if (pace) anchor = game3ds_q12_clock();
+                }
 #else
                 while (g_VBlanks < g_IntervalVBlanks)
-#endif
                 {
                     VSync(SyncMode_Wait);
                     g_VBlanks++;
                     g_PrevVBlanks++;
                 }
+#endif
 #endif
             }
 

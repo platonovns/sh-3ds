@@ -1,4 +1,8 @@
 #include "game.h"
+#ifdef SH_3DS_GAME
+#include "stereo_depth.h"
+extern _Bool game3ds_is_new;
+#endif
 #ifdef SH_3DS_PORT
 #include "game_display.h"
 #endif
@@ -550,11 +554,19 @@ void func_800414E0(GsOT* arg0, VECTOR3* arg1, s32 arg2, q19_12 angle0, q19_12 an
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         if (!g_PsyX_FlashlightActive)
 #endif
+#ifdef SH_3DS_GAME
+        stereo_sprite(poly_g3,arg1->vz);
+#endif
             addPrim(arg0->org, poly_g3);
 
         *(s32*)&poly_f4->x0 = var_t0[j + 51];
         *(s32*)&poly_f4->x1 = var_t0[j + 52];
 
+#ifdef SH_3DS_GAME
+        // Inner ring follows the lamp. The outer two corners remain
+        // attached to the viewport so the subtractive veil has no gaps.
+        if(stereo_strength)stereo_record(poly_f4,arg1->vz,arg1->vz,0,0);
+#endif
         addPrim(&arg0->org[1], poly_f4);
     }
 
@@ -572,6 +584,9 @@ void func_800414E0(GsOT* arg0, VECTOR3* arg1, s32 arg2, q19_12 angle0, q19_12 an
             *(s32*)&poly_g4->x2 = var_a1_3[17 + j];
             *(s32*)&poly_g4->x3 = var_a1_3[(17 + j) + 1];
 
+#ifdef SH_3DS_GAME
+            stereo_sprite(poly_g4,arg1->vz);
+#endif
             addPrim(&arg0->org[1], poly_g4);
         }
     }
@@ -1630,7 +1645,13 @@ q19_12 Ipd_PaddedDistanceToEdgeGet(q19_12 posX, q19_12 posZ, s32 cellX, s32 cell
     dist = Ipd_DistanceToEdgeGet(Q12_TO_Q8(posX), Q12_TO_Q8(posZ), cellX, cellZ);
     if (isExterior)
     {
+        /* Ipd_DistanceToEdgeGet consumes geometry (Q8) coordinates.
+         * Stay below half a 40-unit cell: at most four chunks overlap. */
+#ifdef SH_3DS_GAME
+        dist -= game3ds_is_new ? Q8(19.5f) : Q8(16.0f);
+#else
         dist -= Q12(1.0f);
+#endif
         if (dist < Q12(0.0f))
         {
             dist = Q12(0.0f);
@@ -1748,7 +1769,7 @@ s32 Map_ChunkLoad(s_MapTerrain* map, q19_12 posX0, q19_12 posZ0, q19_12 posX1, q
 #endif
                     chunk = Ipd_FreeChunkFind(map->activeChunks, map->isExterior);
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if (defined(SH_PC_PORT) && !defined(SH_3DS_PORT)) || defined(SH_3DS_GAME)
                     if (chunk == NULL)
                     {
                         continue;
@@ -3267,6 +3288,10 @@ void IpdHeader_FixOffsets(s_IpdHeader* ipdHdr, s_LmHeader** lmHdrs, s32 lmHdrCou
     }
     ipdHdr->isLoaded = true;
 
+#ifdef SH_3DS_GAME
+    extern void room_material_changed(const void *);
+    room_material_changed(NULL);
+#endif
     IpdHeader_FixHeaderOffsets(ipdHdr);
     Ipd_CollisionPtrsInit(&ipdHdr->collisionData);
     LmHeader_FixOffsets(ipdHdr->lmHdr);
@@ -3467,6 +3492,9 @@ static void Pc_WholeMapViewTransFix(const MATRIX* worldMat, MATRIX* viewMat)
 }
 #endif
 
+#ifdef SH_3DS_GAME
+#include "room_ipd.inc"
+#endif
 void Ipd_ChunkDraw(s_IpdHeader* ipdHdr, q19_12 posX, q19_12 posZ, GsOT* ot, bool arg4) // 0x80044090
 {
     #define CHUNK_SUBCELL_SIZE Q8(8.0f)
@@ -3584,9 +3612,28 @@ void Ipd_ChunkDraw(s_IpdHeader* ipdHdr, q19_12 posX, q19_12 posZ, GsOT* ot, bool
 #endif
     {
     temp_fp = &ipdHdr->textureCount + (subcellZ * 10) + (subcellX * 2);
-    for (i = temp_fp[0]; i < (temp_fp[1] + temp_fp[0]); i++)
+    s32 end = temp_fp[0] + temp_fp[1];
+#ifdef SH_3DS_GAME
+    /* Keep authored order, then check buffers omitted by the 4:3 cell
+     * list. Both passes still require the local PVS and view tests. */
+    u32 seen[8] = {0};
+    int widen = game3ds_is_new && g_Map.isExterior;
+    s32 count = end + (widen ? ipdHdr->modelBufferCount : 0);
+#else
+    s32 count = end;
+#endif
+    for (i = temp_fp[0]; i < count; i++)
     {
-        ipdModelBuf = &ipdHdr->modelBuffers[ipdHdr->modelOrderList[i]];
+        unsigned index = i < end ? ipdHdr->modelOrderList[i] : i - end;
+#ifdef SH_3DS_GAME
+        if (widen)
+        {
+            unsigned mask = 1u << (index & 31);
+            if (seen[index >> 5] & mask) continue;
+            seen[index >> 5] |= mask;
+        }
+#endif
+        ipdModelBuf = &ipdHdr->modelBuffers[index];
 
         if (Gfx_ChunkSubcellVisibleCheck(ipdModelBuf, geomX - cellBoundX, geomZ - cellBoundZ, cellBoundX, cellBoundZ))
         {
@@ -3603,7 +3650,10 @@ void Ipd_ChunkDraw(s_IpdHeader* ipdHdr, q19_12 posX, q19_12 posZ, GsOT* ot, bool
                     modelCoord.workm.t[2] += cellBoundZ;
 
                     Vw_CoordToWorldAndViewMatrices(&modelCoord, &worldMat, &viewMat);
-                    func_80057090(&modelInfo, ot, arg4, &viewMat, &worldMat, 0);
+#ifdef SH_3DS_GAME
+                    if(!room_ipd_model(curBufC,ot,arg4,&viewMat,&worldMat))
+#endif
+                        func_80057090(&modelInfo, ot, arg4, &viewMat, &worldMat, 0);
                 }
             }
 
@@ -3641,16 +3691,22 @@ bool Gfx_ChunkSubcellVisibleCheck(s_IpdModelBuffer* modelBuf, q7_8 subcellX, q7_
     }
 #endif
 
+#ifdef SH_3DS_GAME
+    /* Half a subcell covers the chase camera and the wider side rays. */
+    s32 margin = game3ds_is_new && g_Map.isExterior ? Q8(4.0f) : 0;
+#else
+    const s32 margin = 0;
+#endif
     // Run through subcell positions.
     for (curSubcellPos = modelBuf->subcellPositions;
          curSubcellPos < &modelBuf->subcellPositions[modelBuf->subcellCount];
          curSubcellPos++)
     {
-        if (curSubcellPos->vx < subcellX          &&
-            subcellX          < curSubcellPos->vy &&
-            curSubcellPos->vz < subcellZ)
+        if (curSubcellPos->vx - margin < subcellX &&
+            subcellX < curSubcellPos->vy + margin &&
+            curSubcellPos->vz - margin < subcellZ)
         {
-            if (subcellZ < curSubcellPos->pad) // TODO: `pad` access indicates different struct.
+            if (subcellZ < curSubcellPos->pad + margin) // TODO: `pad` access indicates different struct.
             {
                 viewCoord.flg   = true;
                 viewCoord.super = NULL;
@@ -3661,6 +3717,17 @@ bool Gfx_ChunkSubcellVisibleCheck(s_IpdModelBuffer* modelBuf, q7_8 subcellX, q7_
                 viewCoord.workm.t[2] = posZ;
 
                 Vw_CoordToViewSpaceMatrix(&viewCoord, &viewMat);
+#ifdef SH_3DS_GAME
+                if (margin)
+                {
+                    /* Reject only whole boxes beyond a single plane. No
+                     * saturated projections of corners behind the camera. */
+                    RoomBounds bounds = {{modelBuf->minX, Q8(-8.0f), modelBuf->minZ},
+                                         {modelBuf->maxX, Q8(4.0f), modelBuf->maxZ}};
+                    return !room_bounds_outside(&bounds, viewMat.m, viewMat.t[0], viewMat.t[1],
+                                                viewMat.t[2], ReadGeomScreen(), 212, Q8(30.0f));
+                }
+#endif
                 return Vw_AabbVisibleInFrustumCheck(&viewMat,
                                                     modelBuf->minX, Q8(-8.0f), modelBuf->minZ,
                                                     modelBuf->maxX, Q8(4.0f), modelBuf->maxZ,

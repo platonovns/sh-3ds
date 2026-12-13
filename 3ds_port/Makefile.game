@@ -7,7 +7,7 @@ OUTPUT := $(TOPDIR)/silenthill_game
 ARCH := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 GAME_SOURCES := sys/game_main.c sys/syswork_globals.c screen/screen_data.c \
  screen/screen_draw.c screen/screen_fade.c screen/background_draw.c \
- events/title.c text/text_draw.c text/text_debug_draw.c sys/fs_screens.c sys/settings_reset.c \
+ events/title.c text/text_draw.c text/text_debug_draw.c sys/fs_screens.c sys/settings_reset.c gfx/option_brightness_line.c \
  sys/joy.c sys/vsync.c sys/memcard_2.c sys/chara_data_info.c \
  game_boot/game_load.c game_boot/game_boot.c gfx/world_draw.c \
  bodyprog_8005E0DC.c demo.c sys/warm_boot.c items/item_screens_cam.c water.c \
@@ -44,11 +44,11 @@ SCHOOL_SOURCES := player.c map1_s00.c map1_s00_anim_info.c map1_s00_events_data.
 SCHOOL_OBJECTS := $(addprefix $(GAME_BUILD)/map1_s00/,$(SCHOOL_SOURCES:.c=.o)) $(GAME_BUILD)/map1_s00/extracted.o
 MAP_OBJECTS += $(GAME_BUILD)/map0_s02.native.o $(GAME_BUILD)/map1_s00.native.o
 GAME_OBJECTS := $(addprefix $(GAME_BUILD)/,$(GAME_SOURCES:.c=.o)) \
- $(GAME_BUILD)/b_konami.o $(GAME_BUILD)/stream.o $(GAME_BUILD)/saveload.o $(GAME_BUILD)/credits.o $(GAME_BUILD)/retail_main.o
+ $(GAME_BUILD)/b_konami.o $(GAME_BUILD)/stream.o $(GAME_BUILD)/saveload.o $(GAME_BUILD)/options.o $(GAME_BUILD)/credits.o $(GAME_BUILD)/retail_main.o
 CORE_OBJECTS := $(addprefix $(GAME_BUILD)/,$(ENGINE_OBJECTS))
-SDK_OBJECTS := $(addprefix $(GAME_BUILD)/,main_game.o game_cpu_audit.o game_audio_ndsp.o game_xa_thread.o game_texture_cache.o game_texture_decode.o render_3ds.o psx_disc.o sh_disc.o psx_vram.o psx_tim.o stage4_report.o foundation.shbin.o)
+SDK_OBJECTS := $(addprefix $(GAME_BUILD)/,main_game.o game_cpu_audit.o game_audio_ndsp.o game_xa_thread.o game_texture_cache.o game_texture_decode.o render_3ds.o psx_disc.o sh_disc.o regional_table.o psx_vram.o psx_tim.o stage4_report.o foundation.shbin.o stereo.shbin.o)
 SDK_OBJECTS += $(addprefix $(GAME_BUILD)/,game_cpu_recorder.o stage11a_perf.o stage11a_lifetime.o stage11a_alloc.o stage11a_pitch_trace.o)
-BRIDGE_OBJECTS := $(addprefix $(GAME_BUILD)/,game_native.o game_gpu.o game_controls.o game_services.o game_gs.o game_gte_helpers.o math_impl.o game_data.o game_map.o game_lower.o cheryl_anim_info.o cybil_anim_info.o groaner_anim_infos.o as_rodata_reformat.o game_profile.o game_io.o game_tmd.o game_card.o game_card_image.o school_anim_relocate.o)
+BRIDGE_OBJECTS := $(addprefix $(GAME_BUILD)/,game_native.o game_gpu.o game_controls.o game_services.o game_gs.o game_gte_helpers.o math_impl.o game_data.o game_map.o regional_text.o pc_kanji.o game_lower.o game_original_options.o cheryl_anim_info.o cybil_anim_info.o groaner_anim_infos.o as_rodata_reformat.o game_profile.o game_io.o game_tmd.o game_card.o game_card_image.o school_anim_relocate.o)
 AUDIO_OBJECTS := $(addprefix $(GAME_BUILD)/,game_audio_cd.o game_audio_alias.o game_spu.o game_xa.o xa_decode.o PsyX_XAStream.o sd_call.o smf_main.o smf_io.o smf_mid.o smf_snd.o PsyX_SPUCore.o PsyX_SPUReverb.o)
 include school_sources.mk
 include post_school_sources.mk
@@ -84,6 +84,12 @@ endif
 SDK_FLAGS := -g -O2 -std=gnu11 -Wall -Wextra -Werror $(ARCH) -mword-relocations \
  -mno-unaligned-access -ffunction-sections -fdata-sections -D__3DS__ -DSH_3DS_GAME=1 -DSH_PLAYTEST=1 \
  -I$(TOPDIR)/include -I$(TOPDIR)/build -I$(CTRULIB)/include
+ifeq ($(REGIONAL_DIAG),1)
+OUTPUT := $(TOPDIR)/sh_regional_overlay_diag
+SH_3DS_DEPLOY := 0
+ENGINE_CFLAGS += -DSH_3DS_REGIONAL_DIAG=1
+SDK_FLAGS += -DSH_3DS_REGIONAL_DIAG=1
+endif
 ifeq ($(CLASSIC_VIEW),1)
 SDK_FLAGS += -DSH_3DS_CLASSIC=1
 endif
@@ -106,7 +112,7 @@ LIBPATHS := -L$(CTRULIB)/lib
 LIBS := -lcitro3d -lctru -lm
 LD := $(CXX)
 APP_TITLE := SH-3DS
-APP_DESCRIPTION := SH-3DS
+APP_DESCRIPTION := SH-3DS v0.9.5
 APP_AUTHOR := SH-3DS contributors
 _3DSXFLAGS := --smdh=$(OUTPUT).smdh
 .DEFAULT_GOAL := all
@@ -239,14 +245,20 @@ $(GAME_BUILD)/stream.o: ../src/screens/stream/stream.c
 	$(CC) $(ENGINE_CFLAGS) -MMD -MP -c $< -o $@
 $(GAME_BUILD)/saveload.o: ../src/screens/saveload/saveload.c
 	$(CC) $(ENGINE_CFLAGS) -MMD -MP -c $< -o $@
+$(GAME_BUILD)/options.o: ../src/screens/options/options.c
+	$(CC) $(ENGINE_CFLAGS) -MMD -MP -c $< -o $@
 $(GAME_BUILD)/retail_main.o: ../src/main/main.c
 	$(CC) $(ENGINE_CFLAGS) -Dmain=Game3ds_RetailMain -MMD -MP -c $< -o $@
 $(SDK_OBJECTS): CFLAGS = $(SDK_FLAGS)
+ifneq ($(wildcard $(DEVKITPRO)/libctru/include/3ds/services/mcu_common.h),)
+$(GAME_BUILD)/main_game.o: CFLAGS += -DSH_MCU_COMMON
+endif
 $(CORE_OBJECTS) $(BRIDGE_OBJECTS): CFLAGS = $(ENGINE_CFLAGS)
 $(AUDIO_OBJECTS): $(GAME_BUILD)/flags
 $(AUDIO_OBJECTS): CFLAGS = $(ENGINE_CFLAGS) -Wno-missing-braces -I$(TOPDIR)/build/audio
 $(GAME_BUILD)/sound/sound_data.o: CFLAGS = $(ENGINE_CFLAGS) -Wno-missing-braces
 $(GAME_BUILD)/game_spu.o $(GAME_BUILD)/game_xa.o $(GAME_BUILD)/PsyX_XAStream.o $(GAME_BUILD)/PsyX_SPUCore.o $(GAME_BUILD)/PsyX_SPUReverb.o: CXXFLAGS = $(ENGINE_CXXFLAGS) -I$(TOPDIR)/build/audio -I$(TOPDIR)/../pc_port/PsyCross/src/audio
+$(GAME_BUILD)/game_spu.o: CXXFLAGS += -DSH_3DS_GAME=1
 $(GAME_BUILD)/PsyX_GTE.o: CXXFLAGS = $(ENGINE_CXXFLAGS) -DSH_3DS_GAME=1
 $(GAME_BUILD)/PsyX_SPUCore.o: CXXFLAGS += -DSH_3DS_GAME=1
 $(GAME_BUILD)/PsyX_SPUCore.o: Makefile.game
@@ -259,7 +271,7 @@ $(addprefix $(GAME_BUILD)/,$(addsuffix .o,$(STAGE11A_SDK) $(STAGE11A_ENGINE))) $
 $(GAME_BUILD)/stage11a_pitch_trace.o: CFLAGS = $(ENGINE_CFLAGS) $(STAGE11A_DEFINES)
 $(GAME_BUILD)/game_audio_ndsp.o: CFLAGS += -DSH_STAGE11A_SPU_CORE=2
 $(GAME_BUILD)/game_spu.o $(GAME_BUILD)/game_xa.o $(GAME_BUILD)/PsyX_SPUCore.o $(GAME_BUILD)/PsyX_GTE.o: CXXFLAGS += $(STAGE11A_DEFINES) -I$(TOPDIR)/stage11a_b -I$(TOPDIR)/build/psycross/src/gte
-$(GAME_BUILD)/PsyX_SPUCore.o: stage11a_b/PsyX_SPUCore.cpp stage11a_b/PsyX_SPUCore.h
+$(GAME_BUILD)/PsyX_SPUCore.o: stage11a_b/PsyX_SPUCore.cpp stage11a_b/PsyX_SPUCore.h stage11a_b/OldEnvelope.inc
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
 $(GAME_BUILD)/PsyX_GTE.o: stage11a_b/PsyX_GTE.cpp
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
@@ -270,7 +282,15 @@ $(GAME_BUILD)/%.o: %.c
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 $(GAME_BUILD)/%.o: %.cpp
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
-$(GAME_BUILD)/render_3ds.o: build/foundation_shbin.h
+$(GAME_BUILD)/render_3ds.o: build/foundation_shbin.h build/stereo_shbin.h
+# Assemble the optional ;@ instructions only for the stereo program.
+build/stereo.shbin: shaders/foundation.v.pica
+	@mkdir -p build
+	sed 's/^;@//' $< > build/stereo.v.pica
+	picasso -o $@ build/stereo.v.pica
+$(GAME_BUILD)/stereo.shbin.o build/stereo_shbin.h &: build/stereo.shbin
+	cd build && bin2s -a 4 -H stereo_shbin.h stereo.shbin > stereo_shbin.s
+	$(CC) -x assembler-with-cpp -c build/stereo_shbin.s -o $(GAME_BUILD)/stereo.shbin.o
 $(GAME_BUILD)/main_game.o: build/build_identity.h
 build/foundation.shbin: shaders/foundation.v.pica
 	@mkdir -p build
@@ -281,4 +301,3 @@ build/foundation.shbin.o build/foundation_shbin.h &: build/foundation.shbin
 $(GAME_BUILD)/foundation.shbin.o: build/foundation.shbin.o
 	cp $< $@
 -include $(shell find $(GAME_BUILD) -name '*.d' 2>/dev/null)
-

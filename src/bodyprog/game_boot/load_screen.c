@@ -1,4 +1,7 @@
 #include "game.h"
+#ifdef SH_3DS_GAME
+#include "stereo_depth.h"
+#endif
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
 #include <stdio.h>
 #include "sh_log.h"
@@ -172,6 +175,9 @@ void GameBoot_LoadScreen_PlayerRun(void) // 0x80035BE0
 #endif
     vcMoveAndSetCamera(true, false, false, false, false, false, false, false);
     Gfx_FlashlightUpdate();
+#ifdef SH_3DS_GAME
+    stereo_loading_actor(ReadGeomScreen());
+#endif
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     /* Pass timer=0 so func_8003DA9C does not apply a fade-to-black tint.
      * timer_C6 is often near Q12(1.0f) during loading, which scales the

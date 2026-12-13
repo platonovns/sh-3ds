@@ -1,3 +1,11 @@
+#if defined(SH_3DS_PORT)
+#include "stereo_depth.h"
+#define STEREO_PARTICLE_Z(z) unsigned stereo_z=(z)*4u
+#define STEREO_PARTICLE(p) stereo_sprite(p,stereo_z)
+#else
+#define STEREO_PARTICLE_Z(z) ((void)0)
+#define STEREO_PARTICLE(p) ((void)0)
+#endif
 #include <stdlib.h>
 #include "inline_no_dmpsx.h"
 
@@ -35,7 +43,7 @@
 #include "maps/map5/map5_s01.h"
 #endif
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
 #include "main/fileinfo.h" /* g_GameRegion */
 
 /* PAL reslices BG_ETC.TIM (US 128x256 -> 256x128, bottom half placed to the
@@ -60,6 +68,8 @@ static void Pc_BgEtcSpriteBandUvFix(POLY_FT4* poly)
     poly->v3 -= 128;
 }
 
+#endif
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
 /* Snow flake / beam tip sprite: BG_ETC holds a plus of opaque texels inside a
  * 4x4 box (CLUT indices 0 and 1; index 2 is the transparent entry of the snow
  * CLUT rows at VRAM y 96..103). Vanilla covers that box with a right triangle
@@ -2157,7 +2167,7 @@ void func_800CD8E8(s32 arg0, s32 arg1, s_800E330C* arg2) // 0x800CD8E8
         }
     }
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
     Pc_BgEtcSpriteBandUvFix(poly);
 #endif
 
@@ -2233,6 +2243,7 @@ void func_800CD8E8(s32 arg0, s32 arg1, s_800E330C* arg2) // 0x800CD8E8
     gte_rtps();
     gte_stsxy(&poly->x0);
     gte_stszotz(&depth);
+    STEREO_PARTICLE_Z(depth);
 
     depth = depth >> 1;
 
@@ -2266,6 +2277,7 @@ void func_800CD8E8(s32 arg0, s32 arg1, s_800E330C* arg2) // 0x800CD8E8
         poly->y2            = poly->y0;
         poly->y1 = poly->y3 = poly->y0 + temp_a1;
 
+        STEREO_PARTICLE(poly);
         addPrim(&g_OrderingTable0[g_ActiveBufferIdx].org[depth], poly);
 
         GsOUT_PACKET_P = (PACKET*)(poly + 1);
@@ -2411,7 +2423,7 @@ void func_800CE02C(s32 arg0, s32 arg1, s_800E34FC* pos, s32 mapId) // 0x800CE02C
         }
     }
 
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
     Pc_BgEtcSpriteBandUvFix(poly);
 #endif
 
@@ -2425,6 +2437,7 @@ void func_800CE02C(s32 arg0, s32 arg1, s_800E34FC* pos, s32 mapId) // 0x800CE02C
     gte_rtps();
     gte_stsxy(&poly->x0);
     gte_stszotz(&depth);
+    STEREO_PARTICLE_Z(depth);
 
     depthDiv16 = depth >> 4;
     depth      = depth >> 1;
@@ -2459,6 +2472,7 @@ void func_800CE02C(s32 arg0, s32 arg1, s_800E34FC* pos, s32 mapId) // 0x800CE02C
         poly->y2            = poly->y0;
         poly->y1 = poly->y3 = poly->y0 + var_a1;
 
+        STEREO_PARTICLE(poly);
         addPrim(&g_OrderingTable0[g_ActiveBufferIdx].org[depth], poly);
 
         GsOUT_PACKET_P = (PACKET*)&poly[1];
@@ -2839,6 +2853,7 @@ void Particle_SnowDraw(s_Particle* part)
 
         gte_stsxy(&polyFt3->x0);
         gte_stszotz(&zScreenStart);
+        STEREO_PARTICLE_Z(zScreenStart);
 
         if (D_800C39A0 == 1 || D_800C39A0 == 4)
         {
@@ -2941,6 +2956,7 @@ void Particle_SnowDraw(s_Particle* part)
             Pc_SpriteTriToQuad(polyFt3);
 #endif
 
+            STEREO_PARTICLE(polyFt3);
 #if defined(MAP1_S00) || defined(MAP6_S00)
             addPrim(&g_OrderingTable0[g_ActiveBufferIdx].org[zScreenStart], polyFt3);
 #elif defined(MAP7_S03)
@@ -3059,6 +3075,7 @@ void Particle_RainDraw(s_Particle* part, s32 arg1)
 
             gte_stsxy(&poly->x0);
             gte_stszotz(&depth);
+            STEREO_PARTICLE_Z(depth);
             gte_ldv0(&sp28);
             gte_rtps();
 
@@ -3121,7 +3138,7 @@ void Particle_RainDraw(s_Particle* part, s32 arg1)
 #endif
 
                 setUV4(poly, 10, 112, 10, 128, 13, 112, 13, 128);
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
                 /* See the twin site below: keep rain off the PAL font row. */
                 if (g_GameRegion == Region_EUR)
                 {
@@ -3144,6 +3161,7 @@ void Particle_RainDraw(s_Particle* part, s32 arg1)
                 poly->x3 = poly->x1 + 1;
                 poly->y3 = poly->y1;
 
+                STEREO_PARTICLE(poly);
                 addPrim(&g_OrderingTable0[g_ActiveBufferIdx].org[depth], poly);
                 GsOUT_PACKET_P = (PACKET*)(poly + 1);
             }
@@ -3201,6 +3219,7 @@ void Particle_RainDraw(s_Particle* part, s32 arg1)
 
             gte_stsxy(&poly->x0);
             gte_stszotz(&depth);
+            STEREO_PARTICLE_Z(depth);
 
             sp30.vx = Q12_TO_Q8(localPart->position0_0.vx + colorComp);
             sp30.vy = sp20.vy;
@@ -3323,6 +3342,7 @@ void Particle_RainDraw(s_Particle* part, s32 arg1)
                 setRGB0(poly, r, g, b);
 #endif
 
+                STEREO_PARTICLE(poly);
                 addPrim(&g_OrderingTable0[g_ActiveBufferIdx].org[depth], poly);
                 GsOUT_PACKET_P = (PACKET*)(poly + 1);
             }
@@ -3358,6 +3378,7 @@ void Particle_RainDraw(s_Particle* part, s32 arg1)
 
     gte_stsxy(&poly->x0);
     gte_stszotz(&depth);
+    STEREO_PARTICLE_Z(depth);
     gte_ldv0(&sp28);
     gte_rtps();
 
@@ -3370,7 +3391,7 @@ void Particle_RainDraw(s_Particle* part, s32 arg1)
         setPolyFT4(poly);
         setSemiTrans(poly, 1);
         setUV4(poly, 10, 112, 10, 128, 13, 112, 13, 128);
-#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
+#if defined(SH_PC_PORT) && (!defined(SH_3DS_PORT) || defined(SH_3DS_GAME))
         /* v=128 is the PAL FONT16 top row — clamp the bottom edge so rain
          * streaks can't rasterize a glyph sliver (texels 112..127 unmoved). */
         if (g_GameRegion == Region_EUR)
@@ -3397,6 +3418,7 @@ void Particle_RainDraw(s_Particle* part, s32 arg1)
         poly->y1++;
         poly->y3 = poly->y1;
 
+        STEREO_PARTICLE(poly);
         addPrim(&g_OrderingTable0[g_ActiveBufferIdx].org[depth], poly);
         GsOUT_PACKET_P = (PACKET*)(poly + 1);
     }

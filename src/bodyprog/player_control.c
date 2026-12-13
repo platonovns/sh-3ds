@@ -1,8 +1,9 @@
 #include "game.h"
-#include "inline_no_dmpsx.h"
 #ifdef SH_3DS_GAME
 #include "game_controls.h"
+#include "game3ds.h"
 #endif
+#include "inline_no_dmpsx.h"
 
 #include <psyq/libapi.h>
 #include <psyq/libgte.h>
@@ -7654,6 +7655,12 @@ void Player_LowerBodyUpdate(s_SubCharacter* player, s_PlayerExtra* extra) // 0x8
                         {
                             g_SysWork.playerWork.extra.lowerBodyState = PlayerLowerBodyState_AimWalkBackward;
                         }
+#ifdef SH_3DS_GAME
+                        else if (Game3ds_AltCameraActive() && game3ds_control_mode()!=GAME_CONTROL_TANK && g_Player_IsSteppingRightHold)
+                            g_SysWork.playerWork.extra.lowerBodyState = PlayerLowerBodyState_AimSidestepRight;
+                        else if (Game3ds_AltCameraActive() && game3ds_control_mode()!=GAME_CONTROL_TANK && g_Player_IsSteppingLeftHold)
+                            g_SysWork.playerWork.extra.lowerBodyState = PlayerLowerBodyState_AimSidestepLeft;
+#endif
                     }
                 }
 
@@ -11136,6 +11143,91 @@ void Player_CombatUpdate(s_SubCharacter* player, GsCOORDINATE2* coord) // 0x8007
                 D_800C4556 = NO_VALUE;
             }
 #endif
+#if defined(SH_3DS_GAME)
+            /* Free-aim (OTS/TPS): override the auto-target/facing aim with the
+             * CAMERA RAY so the bullet + muzzle particle go where the reticle
+             * (screen center = camera forward) points. Raycast from the camera eye
+             * along its forward; the hit point (or a far point if nothing is hit)
+             * is the aim target, and we aim Harry's hand AT it (converges past the
+             * OTS shoulder offset). Forcing D_800C4554/D_800C4556=NO_VALUE makes the
+             * damage dispatch (~9337) use these unkRot angles instead of a lock;
+             * field_122 keeps the upper-body aim pose pitch in sync. Ranged only
+             * (the enclosing branch already gates weaponAttack>=Handgun). */
+            if (Game3ds_AltCameraActive())
+            {
+                extern VECTOR3 g_TpsCamPos;
+                extern VECTOR3 g_TpsCamFwd;
+                s_RayTrace _tr;
+                VECTOR3    _off, aimPoint;
+                VECTOR3*   _hand = &playerCombat.attackPosition;
+                s32        _pitch;
+                #define SH_AIM_RANGE Q12(60.0f)
+                _off.vx = (s32)(((s64)g_TpsCamFwd.vx * SH_AIM_RANGE) >> 12);
+                _off.vy = (s32)(((s64)g_TpsCamFwd.vy * SH_AIM_RANGE) >> 12);
+                _off.vz = (s32)(((s64)g_TpsCamFwd.vz * SH_AIM_RANGE) >> 12);
+                #undef SH_AIM_RANGE
+                /* A direct pick always wins. A world intersection is also a
+                 * trace hit, so test the character pointer before assisting.
+                 * Keep the original wall/end point when no candidate qualifies. */
+                Ray_CharaTraceQuery(&_tr, &g_TpsCamPos, &_off, player);
+                aimPoint = _tr.target;
+                if (!_tr.character)
+                {
+                    s32 best = 0x7fffffff;
+                    for (int i = 0; i < ARRAY_SIZE(g_SysWork.npcs); ++i)
+                    {
+                        s_SubCharacter* npc = &g_SysWork.npcs[i];
+                        if (npc->model.charaId < Chara_AirScreamer || npc->model.charaId > Chara_MonsterCybil ||
+                            npc->health <= 0) continue;
+                        VECTOR3 center = { npc->position.vx + npc->collision.shapeOffsets.box.vx,
+                                           npc->position.vy + npc->collision.box.offsetY,
+                                           npc->position.vz + npc->collision.shapeOffsets.box.vz };
+                        VECTOR3 delta = { center.vx - g_TpsCamPos.vx, center.vy - g_TpsCamPos.vy, center.vz - g_TpsCamPos.vz };
+                        s32 score = game_focus_score(delta.vx, delta.vy, delta.vz,
+                                                    g_TpsCamFwd.vx, g_TpsCamFwd.vy, g_TpsCamFwd.vz);
+                        if (score < 0 || score >= best) continue;
+                        if (!Ray_CharaTraceQuery(&_tr, &g_TpsCamPos, &delta, player) || _tr.character != npc) continue;
+                        delta.vx = center.vx - _hand->vx;
+                        delta.vy = center.vy - _hand->vy;
+                        delta.vz = center.vz - _hand->vz;
+                        if (!Ray_CharaTraceQuery(&_tr, _hand, &delta, player) || _tr.character != npc) continue;
+                        best = score;
+                        aimPoint = center;
+                    }
+                }
+                /* Yaw: heading from the hand to the aim point (matches the engine's
+                 * ratan2(dx,dz) heading convention used just above). */
+                unkRot.vx = ratan2(aimPoint.vx - _hand->vx, aimPoint.vz - _hand->vz);
+                /* Pitch: aim from the HAND to the camera-ray hit point P so the
+                 * bullet (and muzzle particle) actually go THROUGH the reticle. The
+                 * camera sits above/behind the hand, so using the camera's own pitch
+                 * makes shots under/overshoot the target (bullets missed an enemy
+                 * the reticle was dead-on). The old reason for using camera pitch
+                 * (arms thrown over the head) is gone — the aim pose no longer
+                 * rotates the arms, only the torso leans. Convention: 90 = level,
+                 * <90 = down, >90 = up; horiz>0 keeps ratan2 in the 0..180 range. */
+                {
+                    s32 _dx6   = (aimPoint.vx - _hand->vx) >> 6;
+                    s32 _dz6   = (aimPoint.vz - _hand->vz) >> 6;
+                    s32 _dy6   = (aimPoint.vy - _hand->vy) >> 6;
+                    s32 _horiz = SquareRoot0((u32)(SQUARE(_dx6) + SQUARE(_dz6)));
+                    _pitch = (_horiz != 0 || _dy6 != 0) ? ratan2(_horiz, _dy6)
+                                                        : Q12_ANGLE(90.0f);
+                }
+                /* DAMAGE pitch stays unclamped, like the PSX lock path (its
+                 * D_800C4554 pitch reaches the dispatch raw; only the particle
+                 * angle is clamped). Clamping the damage ray to 56.25 deg from
+                 * level made point-blank shots at low enemies (dogs/crawlers)
+                 * pass over their collision band with the reticle dead-on. */
+                unkRot.vy = _pitch;
+                if (_pitch < Q12_ANGLE(33.75f))  _pitch = Q12_ANGLE(33.75f);
+                if (_pitch > Q12_ANGLE(146.25f)) _pitch = Q12_ANGLE(146.25f);
+                unkAngle              = _pitch;
+                playerProps.field_122 = _pitch;
+                D_800C4554 = NO_VALUE;
+                D_800C4556 = NO_VALUE;
+            }
+#endif
 
             if (player->field_44.field_0 > 0)
             {
@@ -12085,6 +12177,7 @@ void Player_Controller(void) // 0x8007F32C
         g_Player_IsAiming = g_Controller0->clickedBtnFlags & g_GameWorkPtr->config.controllerConfig.aim;
     }
 #ifdef SH_3DS_GAME
+    Game3ds_RunModeApply();
     { extern void Game3ds_TankActions(void); Game3ds_TankActions(); }
 #endif
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
@@ -12202,7 +12295,11 @@ void Player_Controller(void) // 0x8007F32C
                                                       (g_SysWork.playerCombat.weaponAttack < WEAPON_ATTACK(EquippedWeaponId_Handgun, AttackInputType_Tap) &&
                                                        (WEAPON_ATTACK_ID_GET(g_SysWork.playerCombat.weaponAttack) == EquippedWeaponId_Hammer ||
                                                         WEAPON_ATTACK_ID_GET(g_SysWork.playerCombat.weaponAttack) == EquippedWeaponId_RockDrill ||
-                                                        WEAPON_ATTACK_ID_GET(g_SysWork.playerCombat.weaponAttack) == EquippedWeaponId_Katana))))
+                                                        WEAPON_ATTACK_ID_GET(g_SysWork.playerCombat.weaponAttack) == EquippedWeaponId_Katana)))
+#ifdef SH_3DS_GAME
+        && !(Game3ds_ModernStrafeActive() && g_SysWork.playerCombat.weaponAttack >= WEAPON_ATTACK(EquippedWeaponId_Handgun, AttackInputType_Tap))
+#endif
+       )
     {
         if (g_Player_IsMovingForward)
         {

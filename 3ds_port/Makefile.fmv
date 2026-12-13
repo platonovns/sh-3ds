@@ -13,6 +13,6 @@ $(GAME_BUILD)/game_fmv.o: source/game_fmv.c include/game_fmv.h include/fmv_strea
 	$(CC) $(SDK_FLAGS) -MMD -MP -c $< -o $@
 $(GAME_BUILD)/fmv_stream.o: source/fmv_stream.c include/fmv_stream.h
 	$(CC) $(SDK_FLAGS) -MMD -MP -c $< -o $@
-$(GAME_BUILD)/fmv_mdec.o: source/fmv_mdec.c include/fmv_mdec.h
+$(GAME_BUILD)/fmv_mdec.o: source/fmv_mdec.c include/fmv_mdec.h source/fmv_mdec_old.inc
 	$(CC) $(SDK_FLAGS) -Wno-unused-const-variable -MMD -MP -c $< -o $@
 endif

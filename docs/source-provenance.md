@@ -18,8 +18,9 @@ reconstructed or adapted for native pointers, and the port extends the
 as coming from the `MAP0_S01` overlay. Those data remain in the source tree.
 
 The inherited PC-port tree also contains two title-screen TIM files and
-language/font material with their own documented origins; they are not inputs
-to the ordinary 3DS build. Presence in an upstream repository is not a
+language and font material with their own documented origins. The 3DS build
+uses the inherited Japanese font and message mapping for Japanese text.
+The two PC title-screen TIM files are outside the 3DS build. Presence in an upstream repository is not a
 determination of redistribution rights. Conversely, matching reconstructed
 values do not by themselves establish that a C table was copied as binary.
 

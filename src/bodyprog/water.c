@@ -1,6 +1,7 @@
 #include "game.h"
 #ifdef SH_3DS_GAME
 #include "game3ds.h"
+#include "stereo_depth.h"
 #endif
 #include "inline_no_dmpsx.h"
 
@@ -476,6 +477,9 @@ void func_8008D990(s32 arg0, q19_12 arg1, VECTOR3* arg2, s32 arg3, s32 arg4) // 
     temp_s7 = &g_OrderingTable0[g_ActiveBufferIdx].org[1];
     temp_s2 = &g_OrderingTable0[g_ActiveBufferIdx].org[arg2->vz >> 3];
 
+#ifdef SH_3DS_GAME
+    stereo_sprite(poly,arg2->vz);
+#endif
     SetPolyFT4(poly);
 
     poly->tpage = 0x2C;
@@ -516,6 +520,9 @@ void func_8008D990(s32 arg0, q19_12 arg1, VECTOR3* arg2, s32 arg3, s32 arg4) // 
 
     poly++;
 
+#ifdef SH_3DS_GAME
+    stereo_sprite(poly,arg2->vz);
+#endif
     SetPolyFT4(poly);
 
     poly->tpage = 44;
@@ -552,6 +559,9 @@ void func_8008D990(s32 arg0, q19_12 arg1, VECTOR3* arg2, s32 arg3, s32 arg4) // 
 
     poly++;
 
+#ifdef SH_3DS_GAME
+    stereo_sprite(poly,arg2->vz);
+#endif
     SetPolyFT4(poly);
     setSemiTrans(poly, 1);
 
@@ -595,6 +605,9 @@ void func_8008D990(s32 arg0, q19_12 arg1, VECTOR3* arg2, s32 arg3, s32 arg4) // 
         sinCurAngle = Math_Sin(curAngle);
         cosCurAngle = Math_Cos(curAngle);
 
+#ifdef SH_3DS_GAME
+        stereo_sprite(poly,arg2->vz);
+#endif
         SetPolyFT4(poly);
 
         poly->tpage = 0x2C;
@@ -700,7 +713,12 @@ void func_8008D990(s32 arg0, q19_12 arg1, VECTOR3* arg2, s32 arg3, s32 arg4) // 
 
 void func_8008E4EC(s_LmHeader* lmHdr) // 0x8008E4EC
 {
+#ifdef SH_3DS_GAME
+    static char waterMaterial[8] = "DWAVE"; /* PC data_stubs.c */
+    Lm_MaterialFsImageApply1(lmHdr, waterMaterial, &img0, 1);
+#else
     Lm_MaterialFsImageApply1(lmHdr, D_8002B2CC.str, &img0, 1);
+#endif
 }
 
 s_WaterZone* Map_WaterZoneGet(q27_4 posX, q27_4 posZ, s_WaterZone* waterZones)

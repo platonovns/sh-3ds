@@ -1,3 +1,4 @@
+#include "game_disc_path.h"
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* SDK-only movie adapter. Worker owns disc/codec; main owns NDSP channel 1
  * and scanout. Channel 0/Core 2/SPU/callback ownership remain with game audio. */
@@ -5,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "game_fmv.h"
+#include "stereo_panel.h"
 #include "game3ds.h"
 #include "game_audio.h"
 #include "game_xa.h"
@@ -21,7 +23,8 @@ typedef struct {
     uint32_t abort,suspended,done,error,clock,started,resumed;
     uint32_t vw,vr,aw,ar;
     uint32_t decoded,dropped,shown,underflows,worker_core_mask;
-    uint64_t decode_ticks,decode_max;
+    uint64_t decode_ticks,decode_max,show_ticks,play_start,play_ticks;
+    uint32_t old;
     PsxDisc disc;
     FmvStream stream;
     VideoSlot video[VIDEO_SLOTS];
@@ -66,6 +69,10 @@ static void decode_worker(void *user)
          * keep demux/audio moving and omit obsolete intra frames entirely. */
         if(fmv_frame_sample(no)+FMV_RATE/FMV_FPS<load(&m->clock)) {__atomic_fetch_add(&m->dropped,1,__ATOMIC_RELAXED);continue;}
         uint64_t t=svcGetSystemTick();
+#if defined(__3DS__) || defined(FMV_OLD_TEST)
+        if(m->old)r=mdec_decode_frame_old(&ctx,m->stream.bits,bytes,v->rgb);
+        else
+#endif
         r=mdec_decode_frame(&ctx,m->stream.bits,bytes,v->rgb);
         t=svcGetSystemTick()-t;m->decode_ticks+=t;if(t>m->decode_max)m->decode_max=t;
         if(r!=(int)(FMV_WIDTH*FMV_HEIGHT/256u)){put(&m->error,100);break;}
@@ -142,6 +149,106 @@ static void present(const uint8_t *rgb)
     }
     gfxFlushBuffers();gfxSwapBuffers();gspWaitForVBlank();
 }
+#if defined(__3DS__) || defined(FMV_OLD_TEST)
+static void present_old(const uint8_t *bgr)
+{
+    u16 width,height;
+    uint8_t *other=NULL;
+    float depth=0;
+#ifdef __3DS__
+    extern bool game3ds_is_new;
+    if(game3ds_is_new) {
+        float s=osGet3DSliderState();
+        depth=s>0.f?(s>1.f?1.f:s):0.f;
+        if(gfxIs3D()!=(depth>0))gfxSet3D(depth>0);
+        if(depth>0)other=gfxGetFramebuffer(GFX_TOP,GFX_RIGHT,NULL,NULL);
+    }
+#endif
+    const int left=40+panel_offset(depth,0);
+    uint8_t *fb=gfxGetFramebuffer(GFX_TOP,GFX_LEFT,&width,&height);
+    // MDEC has already produced 320 contiguous BGR columns. Copy
+    // each once, keeping the original 16-row matte on both edges.
+    for(unsigned x=0;x<FMV_WIDTH;x++) {
+        uint8_t *column=fb+(x+left)*720;
+        memset(column,0,48);
+        memcpy(column+48,bgr+x*624,624);
+        memset(column+672,0,48);
+    }
+    memset(fb,0,720);
+    memset(fb+(left+320)*720,0,720);
+    /* Discard spatial detail: eight edge-region averages per side. Detect
+     * letterbox rows before sampling so black bars never tint the glow. */
+    unsigned black[FMV_HEIGHT],top=FMV_HEIGHT,bottom=0;
+    for(unsigned y=0;y<FMV_HEIGHT;y++) {
+        black[y]=1;
+        for(unsigned x=0;x<FMV_WIDTH;x+=19)for(unsigned c=0;c<3;c++)
+            if(bgr[(x*FMV_HEIGHT+FMV_HEIGHT-1-y)*3u+c]>3)black[y]=0;
+        if(!black[y]) {if(top==FMV_HEIGHT)top=y;bottom=y+1;}
+    }
+    unsigned colors[2][8][3]={{{0}}};
+    if(bottom>top)for(unsigned band=0;band<8;band++) {
+        unsigned y0=top+(bottom-top)*band/8,y1=top+(bottom-top)*(band+1)/8;
+        if(y1<=y0)y1=y0+1;
+        unsigned count=0;
+        for(unsigned y=y0;y<y1 && y<bottom;y++)if(!black[y])count+=40;
+        for(unsigned x=0;x<40;x++) {
+            for(unsigned y=y0;y<y1 && y<bottom;y++)if(!black[y])for(unsigned c=0;c<3;c++) {
+                colors[0][band][c]+=bgr[(x*FMV_HEIGHT+FMV_HEIGHT-1-y)*3u+c];
+                colors[1][band][c]+=bgr[((FMV_WIDTH-40u+x)*FMV_HEIGHT+FMV_HEIGHT-1-y)*3u+c];
+            }
+        }
+        if(count)for(unsigned side=0;side<2;side++)for(unsigned c=0;c<3;c++)
+            colors[side][band][c]=colors[side][band][c]*65u/(count*100u);
+    }
+    for(unsigned y=0;y<FMV_HEIGHT;y++) {
+        unsigned color[2][3]={{0}};
+        if(!black[y] && bottom>top) {
+            /* Sample centers lie halfway through each of eight bands. */
+            int pos=(int)((y-top)*256u/(bottom-top))-16;
+            unsigned a=pos<0?0:(unsigned)pos/32,frac=pos<0?0:(unsigned)pos%32;
+            if(a>7){a=7;frac=0;}
+            unsigned b=a<7?a+1:a;
+            for(unsigned side=0;side<2;side++)for(unsigned c=0;c<3;c++)
+                color[side][c]=(colors[side][a][c]*(32-frac)+colors[side][b][c]*frac)/32;
+        }
+        for(unsigned side=0;side<2;side++) {
+            const unsigned row=(239u-y-16u)*3u;
+            uint8_t *edge=fb+(side?left+320:0)*720+row;
+            for(unsigned c=0;c<3;c++)edge[c]=color[side][c];
+            if(black[y])continue;
+            for(unsigned k=0;k<2;k++) {
+                uint8_t *p=fb+(side?left+319-k:left+k)*720+row;
+                for(unsigned c=0;c<3;c++)
+                    p[c]=(uint8_t)((p[c]*(2+k)+color[side][c]*(2-k))/4);
+            }
+        }
+    }
+    if(other) {
+        // Decode, letterbox, average and feather only once. The middle
+        // is contiguous in the rotated LCD layout, including both mattes.
+        int right=40+panel_offset(depth,1);
+        memcpy(other+right*720,fb+left*720,320*720);
+        for(int side=0;side<2;side++) {
+            uint8_t edge[720];
+            memcpy(edge,fb+(side?left+320:0)*720,720);
+            for(int eye=0;eye<2;eye++) {
+                int start=eye?right:left;
+                int width=side?80-start:start;
+                int shift=panel_back(depth,eye);
+                for(int i=0;i<width;i++) {
+                    int gain=(int)(256.f*panel_gain(depth,i+.5f+(side?shift:-shift))+.5f);
+                    uint8_t *dst=(eye?other:fb)+(side?399-i:i)*720;
+                    for(unsigned j=0;j<720;j++)dst[j]=(edge[j]*gain+128)>>8;
+                }
+            }
+        }
+    } else for(unsigned side=0;side<2;side++) {
+        uint8_t *edge=fb+(side?360:0)*720;
+        for(unsigned x=1;x<40;x++)memcpy(edge+x*720,edge,720);
+    }
+    gfxFlushBuffers();gfxSwapBuffers();gspWaitForVBlank();
+}
+#endif
 static uint32_t feed_audio(Movie *m)
 {
     /* Return slots only after DSP ownership ends; sequence IDs identify the
@@ -186,8 +293,41 @@ static uint32_t audio_clock(Movie *m)
     }
     return load(&m->clock);
 }
+static void show_video(Movie *m,const uint8_t *image)
+{
+    uint64_t start=svcGetSystemTick();
+#if defined(__3DS__) || defined(FMV_OLD_TEST)
+    if(m->old)present_old(image);
+    else
+#endif
+    present(image);
+    m->show_ticks+=svcGetSystemTick()-start;
+    ++m->shown;
+}
+static uint64_t movie_us(uint64_t ticks)
+{
+    return ticks/SYSCLOCK_ARM11*1000000ull+ticks%SYSCLOCK_ARM11*1000000ull/SYSCLOCK_ARM11;
+}
+// Written and read by the main thread only. Keep the four latest
+// completed or interrupted movies in route headers for SD uploads.
+static char movie_records[4][320];
+static unsigned movie_count;
+void game_fmv_route_report(FILE *f)
+{
+    unsigned n=movie_count<4?movie_count:4;
+    for(unsigned i=0;i<n;i++)
+        fprintf(f,"movie_%u=%s\n",i,movie_records[(movie_count-1-i)&3]);
+}
 static void report(Movie *m,int result)
 {
+    char *record=movie_records[movie_count++&3];
+    snprintf(record,sizeof(movie_records[0]),
+        "id:%u,result:%d,error:%u,limit:%u,old:%u,decoded:%u,shown:%u,dropped:%u,underflows:%u,samples:%u,play_us:%llu,decode_us:%llu,present_us:%llu",
+        (unsigned)m->stream.entry.id,result,(unsigned)load(&m->error),(unsigned)m->stream.entry.frame_limit,
+        (unsigned)m->old,(unsigned)m->decoded,(unsigned)m->shown,(unsigned)m->dropped,(unsigned)m->underflows,
+        (unsigned)load(&m->clock),(unsigned long long)movie_us(m->play_ticks),
+        (unsigned long long)movie_us(m->decode_ticks)/(m->decoded?m->decoded:1),
+        (unsigned long long)movie_us(m->show_ticks)/(m->shown?m->shown:1));
     FILE *f=fopen("sdmc:/3ds/silenthill/fmv_last.txt","w");if(!f)return;
     fprintf(f,"fmv_schema=1\nfile=%lu\nresult=%d\nlimit=%lu\ndecoded=%lu\nshown=%lu\ndropped=%lu\nerror=%lu\nclock_samples=%lu\nrate=37800\nunderflows=%lu\nworker_core_mask=%lu\ndecode_mean_us=%llu\ndecode_max_us=%llu\nheap_movie=%u\nlinear_pcm=%u\ndisc_cache_peak=%lu\n",
         (unsigned long)m->stream.entry.id,result,(unsigned long)m->stream.entry.frame_limit,
@@ -197,16 +337,29 @@ static void report(Movie *m,int result)
         (unsigned long long)(m->decoded?m->decode_ticks*1000000/SYSCLOCK_ARM11/m->decoded:0),
         (unsigned long long)(m->decode_max*1000000/SYSCLOCK_ARM11),
         (unsigned)sizeof(*m),(unsigned)(AUDIO_SLOTS*FMV_AUDIO_FRAMES*4u),(unsigned long)m->disc.cache_peak_bytes);
+    fprintf(f,"old_codec=%u\nplayback_us=%llu\npresent_mean_us=%llu\n",
+            (unsigned)m->old,(unsigned long long)movie_us(m->play_ticks),
+            (unsigned long long)movie_us(m->show_ticks)/(m->shown?m->shown:1));
     fclose(f);
 }
 int32_t game_fmv_play(uint32_t id,uint32_t limit)
 {
+    // A one-shot marker on the isolated Azahar test SD. Ordinary cards
+    // have no such marker and follow the normal movie path.
+    static const char marker[]="sdmc:/3ds/silenthill/azahar_intro_skip.txt";
+    FILE *fixture=fopen(marker,"rb");
+    if(fixture) {
+        char token[6];
+        int skip=fread(token,1,sizeof(token),fixture)==5 && !memcmp(token,"SKIP\n",5);
+        fclose(fixture);
+        if(skip && !remove(marker))return GAME_FMV_SKIPPED;
+    }
     if(!game_audio_output_ready()){game3ds_recoverable("FMV audio",0);return GAME_FMV_ERROR;}
     Movie *m=calloc(1,sizeof(*m));if(!m){game3ds_recoverable("FMV allocation",0);return GAME_FMV_ERROR;}
     m->stream.entry.id=id;
     Thread worker=NULL;aptHookCookie cookie;int hooked=0,began=0,channel=0,result=GAME_FMV_ERROR;
     uint64_t begin_tick=0;ShDisc sh;FmvEntry entry;
-    int r=PsxDisc_OpenBuffered(&m->disc,"sdmc:/3ds/silenthill/sh1.bin","sdmc:/3ds/silenthill/sh1.cue",m->disc_stdio,sizeof(m->disc_stdio));
+    int r=PsxDisc_OpenBuffered(&m->disc,game_disc_bin(),game_disc_cue(),m->disc_stdio,sizeof(m->disc_stdio));
     if(r)goto cleanup;
     r=ShDisc_Init(&sh,&m->disc);if(r)goto cleanup;
     r=fmv_entry(&sh,id,limit,&entry);if(r)goto cleanup;
@@ -219,7 +372,14 @@ int32_t game_fmv_play(uint32_t id,uint32_t limit)
     ndspChnSetRate(MOVIE_CHANNEL,FMV_RATE);ndspChnSetFormat(MOVIE_CHANNEL,NDSP_FORMAT_STEREO_PCM16);
     float mix[12]={80.0f/127.0f,80.0f/127.0f};ndspChnSetMix(MOVIE_CHANNEL,mix);
     aptHook(&cookie,apt_hook,m);hooked=1;
-    worker=threadCreate(decode_worker,m,32*1024,0x30,3,false);
+#if defined(FMV_OLD_TEST)
+    m->old=1;
+#elif defined(__3DS__)
+    extern bool game3ds_is_new;
+    m->old=1; // Fast MDEC on both models. New still requests a dedicated decoder core.
+    if(game3ds_is_new)
+#endif
+        worker=threadCreate(decode_worker,m,32*1024,0x30,3,false);
     if(!worker)worker=threadCreate(decode_worker,m,32*1024,0x30,-2,false);
     if(!worker){put(&m->error,103);goto cleanup;}
     uint32_t armed=0,last_clock=0,was_empty=0;
@@ -235,7 +395,8 @@ int32_t game_fmv_play(uint32_t id,uint32_t limit)
         uint32_t queued=feed_audio(m);
         VideoSlot *v=&m->video[m->vr];
         if(!load(&m->started) && (queued>=3 || load(&m->done)) && load(&v->state)==SLOT_READY) {
-            present(v->rgb);++m->shown;put(&v->state,SLOT_FREE);m->vr=(m->vr+1)%VIDEO_SLOTS;
+            show_video(m,v->rgb);put(&v->state,SLOT_FREE);m->vr=(m->vr+1)%VIDEO_SLOTS;
+            m->play_start=svcGetSystemTick();
             put(&m->started,1);ndspChnSetPaused(MOVIE_CHANNEL,false);progress=svcGetSystemTick();
         }
         if(load(&m->started)) {
@@ -245,7 +406,7 @@ int32_t game_fmv_play(uint32_t id,uint32_t limit)
             was_empty=!queued;
             v=&m->video[m->vr];
             if(load(&v->state)==SLOT_READY && now>=fmv_frame_sample(v->number)) {
-                if(now<fmv_frame_sample(v->number)+FMV_RATE/FMV_FPS) {present(v->rgb);++m->shown;}
+                if(now<fmv_frame_sample(v->number)+FMV_RATE/FMV_FPS) {show_video(m,v->rgb);}
                 else __atomic_fetch_add(&m->dropped,1,__ATOMIC_RELAXED);
                 put(&v->state,SLOT_FREE);m->vr=(m->vr+1)%VIDEO_SLOTS;
             }
@@ -256,6 +417,7 @@ int32_t game_fmv_play(uint32_t id,uint32_t limit)
         svcSleepThread(1000000);
     }
 cleanup:
+    if(load(&m->started))m->play_ticks=svcGetSystemTick()-m->play_start;
     put(&m->abort,1);
     if(worker){threadJoin(worker,UINT64_MAX);threadFree(worker);}
     if(hooked)aptUnhook(&cookie);
@@ -265,6 +427,10 @@ cleanup:
             if(!aptMainLoop()){result=GAME_FMV_EXIT;break;}
             hidScanInput();if(!(hidKeysHeld()&KEY_START))break;gspWaitForVBlank();
         }
+#ifdef __3DS__
+        // CPU scanout owns both LCD buffers only inside playback.
+        if(game3ds_is_new && gfxIs3D())gfxSet3D(false);
+#endif
         game_fmv_platform_end(begin_tick);
     }
     if(r && !load(&m->error))put(&m->error,(uint32_t)-r);

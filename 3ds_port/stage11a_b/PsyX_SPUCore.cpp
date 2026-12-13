@@ -30,7 +30,7 @@ namespace PsyX
 // specification). This is a fixed data table describing real silicon
 // behavior (like a CRC table), not creative content.
 // ---------------------------------------------------------------------------
-static const int16_t s_gaussTable[512] =
+static constexpr int16_t s_gaussTable[512] =
 {
     -0x0001,-0x0001,-0x0001,-0x0001,-0x0001,-0x0001,-0x0001,-0x0001,
     -0x0001,-0x0001,-0x0001,-0x0001,-0x0001,-0x0001,-0x0001,-0x0001,
@@ -1454,6 +1454,310 @@ static void CopySilentDecoder(SPUVoiceState& a,const SPUVoiceState& b)
 }
 #endif
 
+#ifdef SH_STAGE11A_TRACEFIX
+// Sustain and Release never change phase by themselves. Probe the same
+// envelope routine at counter zero and just before a tick. If no tick
+// can occur or the level is already stationary, commit all counter ticks
+// together. End+Mute overwrites this prediction at the decoder boundary.
+static bool AdvanceFlatEnvelope(SPUVoiceState& v, unsigned count)
+{
+    if(v.envPhase==EnvPhase::Off)return true;
+    const bool sustain=v.envPhase==EnvPhase::Sustain;
+    if((!sustain && v.envPhase!=EnvPhase::Release) || v.envCounter>=0x8000)return false;
+    const int shift=sustain?(v.attr.sr>>2)&31:v.attr.rr&31;
+    const int sel=sustain?v.attr.sr&3:0;
+    const bool exp=sustain?(v.attr.s_mode&1)!=0:v.attr.r_mode!=0;
+    const bool dec=!sustain || (v.attr.s_mode&2)!=0;
+    int32_t level=v.envLevel;
+    uint32_t inc=0;
+    const bool tick=StepGenericEnvelope(level,inc,shift,sel,sustain,exp,dec,false);
+    if(tick)inc=0x8000;
+    const unsigned end=v.envCounter+count*inc;
+    if(end>=0x8000) {
+        if(!tick) {
+            uint32_t probe=0x7fff;
+            StepGenericEnvelope(level,probe,shift,sel,sustain,exp,dec,false);
+        }
+        if(level!=v.envLevel)return false;
+    }
+    v.envCounter=end&0x7fff;
+    return true;
+}
+
+static unsigned spanVoices,flatVoices;
+extern "C" void old_spu_span_counts(unsigned *spans,unsigned *flat)
+{
+    *spans=__atomic_load_n(&spanVoices,__ATOMIC_RELAXED);
+    *flat=__atomic_load_n(&flatVoices,__ATOMIC_RELAXED);
+}
+static unsigned roomBlocks,groupFrames,octetFrames;
+extern "C" unsigned old_spu_octet_frames()
+{
+    return __atomic_load_n(&octetFrames,__ATOMIC_RELAXED);
+}
+extern "C" unsigned old_spu_group_frames()
+{
+    return __atomic_load_n(&groupFrames,__ATOMIC_RELAXED);
+}
+extern "C" unsigned old_spu_room_blocks(void)
+{
+    return __atomic_load_n(&roomBlocks,__ATOMIC_RELAXED);
+}
+static unsigned blockMixer, blockVoices, blockSilent;
+extern "C" void old_spu_mixer(unsigned enabled)
+{
+    __atomic_store_n(&blockMixer,enabled,__ATOMIC_RELEASE);
+}
+extern "C" void old_spu_counts(unsigned *direct,unsigned *silent)
+{
+    *direct=__atomic_load_n(&blockVoices,__ATOMIC_RELAXED);
+    *silent=__atomic_load_n(&blockSilent,__ATOMIC_RELAXED);
+}
+
+// Only move reads ahead of reverb when all eight write taps wrap inside
+// the work area. Larger custom offsets can wrap twice in MemoryHalfwordIndex.
+static unsigned ReadOnlyPrefix(const PsyX_SPUReverb::Reverb& rv)
+{
+    if(!rv.GetMasterEnable())return kSpuRamSize;
+    const unsigned base=rv.GetBaseAddressRaw()*8u;
+    const auto& r=rv.GetRegisters();
+    for(unsigned tap : {r.mLSAME,r.mRSAME,r.mLDIFF,r.mRDIFF,
+                        r.mLAPF1,r.mRAPF1,r.mLAPF2,r.mRAPF2})
+        if(tap*8u>kSpuRamSize-base)return 0;
+    return base;
+}
+
+static unsigned liteBlocks, liteVoices, quarterVoices,eighthVoices,changingVoices;
+extern "C" unsigned old_spu_changing_voices()
+{
+    return __atomic_load_n(&changingVoices,__ATOMIC_RELAXED);
+}
+extern "C" unsigned old_spu_eighth_voices()
+{
+    return __atomic_load_n(&eighthVoices,__ATOMIC_RELAXED);
+}
+extern "C" unsigned old_spu_quarter_voices()
+{
+    return __atomic_load_n(&quarterVoices,__ATOMIC_RELAXED);
+}
+extern "C" void old_spu_lite_counts(unsigned *blocks,unsigned *voices)
+{
+    *blocks=__atomic_load_n(&liteBlocks,__ATOMIC_RELAXED);
+    *voices=__atomic_load_n(&liteVoices,__ATOMIC_RELAXED);
+}
+
+// Mode 5 keeps the same Gaussian curve and ADPCM phase. Store each phase
+// in two contiguous halfword pairs for ARM11 dual signed multiply-add.
+// Each dot product fits int32. Rounding once instead of four times differs
+// by 0..3 units, so subtract the mean bias. The final voice sample uses
+// the original rounding for exact OUTX and subsequent modulation.
+struct PackedGaussian {
+    struct Pair { unsigned a,b; } phase[256];
+    constexpr PackedGaussian():phase{} {
+        for(int i=0;i<256;i++) {
+            phase[i].a=uint16_t(s_gaussTable[255-i]) | (unsigned(uint16_t(s_gaussTable[511-i]))<<16);
+            phase[i].b=uint16_t(s_gaussTable[256+i]) | (unsigned(uint16_t(s_gaussTable[i]))<<16);
+        }
+    }
+};
+static constexpr PackedGaussian packedGauss{};
+static inline int BusSample(const int16_t* taps,unsigned i,bool packed)
+{
+    if(!packed)
+        return ((s_gaussTable[255-i]*taps[0])>>15)
+             + ((s_gaussTable[511-i]*taps[1])>>15)
+             + ((s_gaussTable[256+i]*taps[2])>>15)
+             + ((s_gaussTable[i]*taps[3])>>15);
+#if defined(__arm__) && defined(__ARM_FEATURE_SIMD32)
+    const unsigned a=uint16_t(taps[0])|(unsigned(uint16_t(taps[1]))<<16);
+    const unsigned b=uint16_t(taps[2])|(unsigned(uint16_t(taps[3]))<<16);
+    int sum;
+    asm("smuad %0, %1, %2" : "=r"(sum) : "r"(a),"r"(packedGauss.phase[i].a));
+    asm("smlad %0, %1, %2, %3" : "=r"(sum) : "r"(b),"r"(packedGauss.phase[i].b),"r"(sum));
+#else
+    const auto& c=packedGauss.phase[i];
+    int sum=int16_t(c.a)*taps[0]+int16_t(c.a>>16)*taps[1]
+           +int16_t(c.b)*taps[2]+int16_t(c.b>>16)*taps[3];
+#endif
+    // Average floor error tends to zero for silence, so special-case it.
+    return sum ? ((sum-49152)>>15) : 0;
+}
+
+// A 22.05 kHz voice bus cannot carry bright material above 11 kHz.
+// Leave unclassified attacks and bright/noisy ADPCM on the original
+// path. First-difference magnitude is a proxy for high-band content,
+// available at block granularity without a second decode.
+static bool NeedsFullRate(const SPUVoiceState& v,unsigned step)
+{
+    if(step>kPitchUnity)return true;
+    if(step<=kPitchUnity/2)return false;
+    if(!v.blockValid)return true;
+    unsigned level=0,difference=0;
+    for(int i=1;i<kAdpcmBlockSamples;i++) {
+        const int x=v.blockSamples[i], d=x-v.blockSamples[i-1];
+        level+=x<0?-x:x;
+        difference+=d<0?-d:d;
+    }
+    // Both sides fit in 32 bits (27*65535*1024 at worst).
+    return difference*(step>>2)>level*(kPitchUnity>>2);
+}
+
+// Reserve the 11.025 kHz bus for low-band, already-decoded voices.
+// Reject large pitch and rough blocks, including transients. The maximum
+// product of difference and pitch is 27*65535*2048, below UINT32_MAX.
+static bool LowBand(const SPUVoiceState& v,unsigned step,unsigned divisor)
+{
+    if(step>kPitchUnity || !v.blockValid)return false;
+    unsigned level=0,difference=0;
+    for(int i=1;i<kAdpcmBlockSamples;i++) {
+        const int x=v.blockSamples[i], d=x-v.blockSamples[i-1];
+        level+=x<0?-x:x;
+        difference+=d<0?-d:d;
+    }
+    return level && difference*(step>>1)<=level*(kPitchUnity/divisor);
+}
+
+// Resample the sum rather than every voice. The sparse pass seeds the
+// odd slots before the ordinary half-rate pass. Include an exact first
+// sample for a seamless transition between blocks.
+// Upsample the dry/wet stereo buses once before the ordinary 44.1 kHz
+// master and reverb stages. Preserve end-of-block state even if the next
+// block changes mixer, enables pitch modulation or requests split output.
+#include "OldEnvelope.inc"
+
+template<int stride>
+uint32_t SPUCore::MixSteadyBus(Bus* bus,int frames,uint32_t skip,unsigned limit,bool packed,bool seeded,unsigned *varyingCount)
+{
+    if(frames<16 || frames%stride)return 0;
+    uint32_t taken=0;
+    for(int vi=0;vi<kNumVoices;vi++) {
+        const unsigned bit=1u<<vi;
+        if(skip&bit)continue;
+        auto& v=m_voices[vi];
+        if(v.noiseMode || v.pitchModEnable || (vi+1<kNumVoices && m_voices[vi+1].pitchModEnable) ||
+           v.ovrPcm || v.attr.volmode.left!=SPU_VOICE_DIRECT16 ||
+           v.attr.volmode.right!=SPU_VOICE_DIRECT16 || !v.envLevel)continue;
+        const unsigned step=v.attr.pitch;
+        if(!step || (stride>=4?!LowBand(v,step,stride==8?14:6):NeedsFullRate(v,step)))continue;
+        // Never reorder an ADPCM fetch across a possible work RAM write.
+        const unsigned end=v.pitchCounter+step*frames;
+        const unsigned span=((end/kPitchUnity+27)/28)*kAdpcmBlockBytes;
+        if(span>limit || v.curAddr>limit-span || v.repeatAddr>limit-span)continue;
+        const bool varying=!AdvanceFlatEnvelope(v,frames);
+        if(varying) {
+            if(!varyingCount)continue;
+            ++*varyingCount;
+        }
+        if(!taken && !seeded)std::memset(bus,0,frames*sizeof(*bus));
+        taken|=bit;
+        const int32_t left=v.curVolL=int32_t(v.attr.volume.left)*2;
+        const int32_t right=v.curVolR=int32_t(v.attr.volume.right)*2;
+        v.attr.volumex.left=SaturateS16(left);
+        v.attr.volumex.right=SaturateS16(right);
+        const bool wet=v.reverbSend;
+        int16_t raw[4+kAdpcmBlockSamples];
+        for(int i=0;i<4;i++)raw[i]=v.interpTaps[3-i];
+        unsigned available=v.blockValid?kAdpcmBlockSamples-v.blockSamplePos:0;
+        if(available)std::memcpy(raw+4,v.blockSamples+v.blockSamplePos,available*sizeof(int16_t));
+        unsigned phase=v.pitchCounter;
+        int32_t sample=0;
+        OldEnvelope envelope;
+        for(int f=0;f<frames;f+=f?stride:stride-1) {
+            const unsigned advance=f==0?1:f==stride-1?stride-1:stride;
+            // Envelope and key-off are still clocked at 44.1 kHz. A forced
+            // release resets the counter on the actual block crossing.
+            unsigned ticks=advance;
+            phase+=advance*step;
+            if(phase/kPitchUnity>available) {
+                std::memmove(raw,raw+available,4*sizeof(int16_t));
+                phase-=available*kPitchUnity;
+                const bool mute=v.blockValid && v.blockLoopEnd && v.forceReleaseOnBlockEnd;
+                v.blockSamplePos=kAdpcmBlockSamples;
+                ShiftInNextRawSample(v,vi);
+                if(mute) {
+                    // End+Mute may have fired on the intervening 44.1k
+                    // tick. Release at zero stays silent but the counter
+                    // must still include that tick.
+                    unsigned earlier=0;
+                    while(earlier+1<advance && phase>=kPitchUnity+(earlier+1)*step)++earlier;
+                    if(varying)ticks=earlier+1;
+                    else AdvanceFlatEnvelope(v,frames-f+earlier);
+                }
+                v.blockSamplePos=0;
+                available=kAdpcmBlockSamples;
+                std::memcpy(raw+4,v.blockSamples,sizeof(v.blockSamples));
+            }
+            if(varying && !envelope.advance(v,ticks))for(unsigned n=0;n<ticks;n++)StepAdsr(v);
+            if(!v.envLevel){sample=0;continue;}
+            const int16_t *taps=raw+phase/kPitchUnity;
+            const unsigned i=(phase>>4)&255;
+            const int32_t value=BusSample(taps,i,packed && f+1<frames);
+            sample=(value*v.envLevel)>>15;
+            const int32_t l=(int64_t(sample)*left)>>15;
+            const int32_t r=(int64_t(sample)*right)>>15;
+            bus[f].l+=l;bus[f].r+=r;
+            if(wet){bus[f].wetL+=l;bus[f].wetR+=r;}
+        }
+        const unsigned consumed=phase/kPitchUnity;
+        v.blockSamplePos+=consumed;
+        v.pitchCounter=phase%kPitchUnity;
+        for(int i=0;i<4;i++)v.interpTaps[3-i]=raw[consumed+i];
+        v.attr.envx=int16_t(v.envLevel);
+        v.lastOutX=SaturateS16(sample);
+    }
+    if(taken || seeded) {
+        // Four-point midpoint interpolation in the interior, linear at
+        // the two boundaries. Even a full set of voices fits in int32_t.
+        auto midpoint=[](int a,int b,int c,int d){return (9*(b+c)-a-d+8)>>4;};
+        auto edge=[](int a,int b){return (a+b+1)>>1;};
+        if(stride==8) {
+            // Complete the quarter-rate grid once for the combined bass bus.
+            const Bus& a=bus[0];const Bus& b=bus[7];
+            auto first=[](int x,int y){return (4*x+3*y)/7;};
+            bus[3]={first(a.l,b.l),first(a.r,b.r),first(a.wetL,b.wetL),first(a.wetR,b.wetR)};
+            for(int f=11;f<frames;f+=8) {
+                const Bus& u=bus[f-4];const Bus& v=bus[f+4];
+                if(f==11 || f+12>=frames)
+                    bus[f]={edge(u.l,v.l),edge(u.r,v.r),edge(u.wetL,v.wetL),edge(u.wetR,v.wetR)};
+                else {
+                    const Bus& p=bus[f-12];const Bus& q=bus[f+12];
+                    bus[f]={midpoint(p.l,u.l,v.l,q.l),midpoint(p.r,u.r,v.r,q.r),
+                            midpoint(p.wetL,u.wetL,v.wetL,q.wetL),midpoint(p.wetR,u.wetR,v.wetR,q.wetR)};
+                }
+            }
+            return taken;
+        }
+        if(stride==4) {
+            auto first=[](int a,int b){return (2*a+b)/3;};
+            const Bus& a=bus[0];const Bus& b=bus[3];
+            bus[1]={first(a.l,b.l),first(a.r,b.r),first(a.wetL,b.wetL),first(a.wetR,b.wetR)};
+            for(int f : {5,frames-3}) {
+                const Bus& u=bus[f-2];const Bus& v=bus[f+2];
+                bus[f]={edge(u.l,v.l),edge(u.r,v.r),edge(u.wetL,v.wetL),edge(u.wetR,v.wetR)};
+            }
+            for(int f=9;f<frames-3;f+=4) {
+                const Bus& u=bus[f-6];const Bus& v=bus[f-2];
+                const Bus& w=bus[f+2];const Bus& z=bus[f+6];
+                bus[f]={midpoint(u.l,v.l,w.l,z.l),midpoint(u.r,v.r,w.r,z.r),
+                        midpoint(u.wetL,v.wetL,w.wetL,z.wetL),midpoint(u.wetR,v.wetR,w.wetR,z.wetR)};
+            }
+            return taken;
+        }
+        for(int f : {2,frames-2}) {
+            const Bus& a=bus[f-1];const Bus& b=bus[f+1];
+            bus[f]={edge(a.l,b.l),edge(a.r,b.r),edge(a.wetL,b.wetL),edge(a.wetR,b.wetR)};
+        }
+        for(int f=4;f<frames-2;f+=2) {
+            const Bus& a=bus[f-3];const Bus& b=bus[f-1];
+            const Bus& c=bus[f+1];const Bus& d=bus[f+3];
+            bus[f]={midpoint(a.l,b.l,c.l,d.l),midpoint(a.r,b.r,c.r,d.r),
+                    midpoint(a.wetL,b.wetL,c.wetL,d.wetL),midpoint(a.wetR,b.wetR,c.wetR,d.wetR)};
+        }
+    }
+    return taken;
+}
+#endif
+
 void SPUCore::RenderFrames(int16_t* outInterleavedLR, int frameCount, SplitOutput* split)
 {
     uint32_t frozenVoices = 0;
@@ -1531,6 +1835,191 @@ void SPUCore::RenderFrames(int16_t* outInterleavedLR, int frameCount, SplitOutpu
     game_spu_silent_fast_observe(silentEligibleVoices, silentAdvanceVoices | silentGroupedVoices, silentGroupedVoices,
                                 frameCount > 0 ? (unsigned)frameCount : 0);
 #endif
+    // Old 3DS: accumulate direct voices in voice order across a whole NDSP
+    // block. Noise, PMON chains, sweep and RAM aliases keep sample order.
+    Bus bus[512];
+    bool mixed=false;
+#ifdef SH_STAGE11A_TRACEFIX
+    const unsigned requested=__atomic_load_n(&blockMixer,__ATOMIC_ACQUIRE);
+    const bool roomMixer=requested>=4 && requested<=9;
+    const unsigned mixer=roomMixer?3:requested;
+#if defined(SH_SPU_ROOM_SPECIALIZATION)
+    bool room=false;
+    const bool shortRoom=requested>=6 && !split && m_cdQueue.empty();
+    if(roomMixer && frameCount>0) {
+        const auto& preset=PsyX_SPUReverb::GetPreset(PsyX_SPUReverb::PresetId::Room);
+        // Verify the live register image, not just the requested mode.
+        room=m_reverb.GetBaseAddressRaw()*8u==kSpuRamSize-preset.workAreaBytes &&
+             std::memcmp(&m_reverb.GetRegisters(),&preset.regs,sizeof(preset.regs))==0;
+        if(room)__atomic_fetch_add(&roomBlocks,1u,__ATOMIC_RELAXED);
+    }
+#endif
+    if(!split && frameCount>0 && frameCount<=512 && mixer) {
+        const unsigned limit=ReadOnlyPrefix(m_reverb);
+        unsigned direct=0,silent=0,flatCount=0;
+        if(mixer==3) {
+            const uint32_t skip=frozenVoices|silentAdvanceVoices;
+            // Leave mode 6 in charge while XA is queued. Retain the full
+            // output and envelope clock for every mode.
+            unsigned changing=0;
+            unsigned *counter=requested>=7 && m_cdQueue.empty()?&changing:nullptr;
+            const uint32_t bass=counter ? MixSteadyBus<8>(bus,frameCount,skip,limit,false,false):0;
+            if(bass)__atomic_fetch_add(&eighthVoices,__builtin_popcount(bass),__ATOMIC_RELAXED);
+            const uint32_t quarter=requested>=6 ? bass|MixSteadyBus<4>(bus,frameCount,skip|bass,limit,false,bass!=0,counter):0;
+            if(quarter)__atomic_fetch_add(&quarterVoices,__builtin_popcount(quarter),__ATOMIC_RELAXED);
+            const uint32_t half=quarter|MixSteadyBus<2>(bus,frameCount,skip|quarter,limit,requested==5,quarter!=0,counter);
+            frozenVoices|=half;
+            mixed=half!=0;
+            direct=__builtin_popcount(half);
+            flatCount=direct-changing;
+            if(changing)__atomic_fetch_add(&changingVoices,changing,__ATOMIC_RELAXED);
+            __atomic_fetch_add(&liteBlocks,1u,__ATOMIC_RELAXED);
+            __atomic_fetch_add(&liteVoices,direct,__ATOMIC_RELAXED);
+        }
+        for(int vi=0;vi<kNumVoices;++vi) {
+            const unsigned bit=1u<<vi;
+            if(frozenVoices&bit)continue;
+            auto& v=m_voices[vi];
+            if(v.pitchModEnable || (vi+1<kNumVoices && m_voices[vi+1].pitchModEnable) ||
+               v.noiseMode || v.ovrPcm || v.attr.volmode.left!=SPU_VOICE_DIRECT16 ||
+               v.attr.volmode.right!=SPU_VOICE_DIRECT16)continue;
+            const unsigned step=ResolveVoiceStep(v,vi,0);
+            const unsigned end=v.pitchCounter+step*frameCount;
+            // Each jump is either to the original repeat address or to a
+            // loop start encountered on one of the two bounded read paths.
+            const unsigned span=((end/kPitchUnity+27)/28)*kAdpcmBlockBytes;
+            if(span>limit || v.curAddr>limit-span || v.repeatAddr>limit-span)continue;
+            frozenVoices|=bit;
+            if(silentAdvanceVoices&bit) {
+                unsigned n=end/kPitchUnity;
+                v.pitchCounter=end%kPitchUnity;
+                // Only the final four raw samples survive in interpTaps.
+                // Still execute every block transition, including End+Mute.
+                while(n) {
+                    if(n>4 && v.blockValid && v.blockSamplePos<kAdpcmBlockSamples) {
+                        unsigned skip=std::min(n-4,unsigned(kAdpcmBlockSamples-v.blockSamplePos));
+                        v.blockSamplePos+=skip;
+                        n-=skip;
+                    } else {
+                        ShiftInNextRawSample(v,vi);
+                        --n;
+                    }
+                }
+                ++silent;
+                continue;
+            }
+            if(!mixed){std::memset(bus,0,frameCount*sizeof(Bus));mixed=true;}
+            ++direct;
+            v.curVolL=int32_t(v.attr.volume.left)*2;
+            v.curVolR=int32_t(v.attr.volume.right)*2;
+            v.attr.volumex.left=SaturateS16(v.curVolL);
+            v.attr.volumex.right=SaturateS16(v.curVolR);
+            int32_t sample=0;
+            if(mixer==2 || mixer==3) {
+                // raw[0..3] is the history in playback order. Walk the
+                // decoded block by phase, without shifting four taps on
+                // every sample. Decode only on the exact crossing tick.
+                int16_t raw[4+kAdpcmBlockSamples];
+                for(int i=0;i<4;i++)raw[i]=v.interpTaps[3-i];
+                unsigned available=v.blockValid?kAdpcmBlockSamples-v.blockSamplePos:0;
+                if(available)std::memcpy(raw+4,v.blockSamples+v.blockSamplePos,available*sizeof(int16_t));
+                unsigned phase=v.pitchCounter;
+                bool flat=AdvanceFlatEnvelope(v,frameCount);
+                flatCount+=flat;
+                for(int f=0;f<frameCount;++f) {
+                    phase+=step;
+                    if(phase/kPitchUnity>available) {
+                        // At most four raw samples per tick, versus 28 in
+                        // a fresh block. Carry even a short initial tail.
+                        std::memmove(raw,raw+available,4*sizeof(int16_t));
+                        phase-=available*kPitchUnity;
+                        const bool mute=v.blockValid && v.blockLoopEnd && v.forceReleaseOnBlockEnd;
+                        v.blockSamplePos=kAdpcmBlockSamples;
+                        ShiftInNextRawSample(v,vi);
+                        if(mute)flat=AdvanceFlatEnvelope(v,frameCount-f);
+                        v.blockSamplePos=0;
+                        available=kAdpcmBlockSamples;
+                        std::memcpy(raw+4,v.blockSamples,sizeof(v.blockSamples));
+                    }
+                    if(!flat)StepAdsr(v);
+                    if(!v.envLevel){sample=0;continue;}
+                    const int16_t* taps=raw+phase/kPitchUnity;
+                    const unsigned i=(phase>>4)&255;
+                    // Round each term separately, exactly like GaussInterpolate.
+                    const int32_t value=BusSample(taps,i,requested==5 && f+1<frameCount);
+                    sample=(value*v.envLevel)>>15;
+                    const int32_t l=(int64_t(sample)*v.curVolL)>>15;
+                    const int32_t r=(int64_t(sample)*v.curVolR)>>15;
+                    bus[f].l+=l;bus[f].r+=r;
+                    if(v.reverbSend){bus[f].wetL+=l;bus[f].wetR+=r;}
+                }
+                const unsigned consumed=phase/kPitchUnity;
+                v.blockSamplePos+=consumed;
+                v.pitchCounter=phase%kPitchUnity;
+                for(int i=0;i<4;i++)v.interpTaps[3-i]=raw[consumed+i];
+            } else for(int f=0;f<frameCount;++f) {
+                v.pitchCounter+=step;
+                while(v.pitchCounter>=kPitchUnity) {
+                    ShiftInNextRawSample(v,vi);
+                    v.pitchCounter-=kPitchUnity;
+                }
+                StepAdsr(v);
+                sample=(GaussInterpolate(v.interpTaps,(v.pitchCounter>>4)&255)*v.envLevel)>>15;
+                const int32_t l=(int64_t(sample)*v.curVolL)>>15;
+                const int32_t r=(int64_t(sample)*v.curVolR)>>15;
+                bus[f].l+=l;bus[f].r+=r;
+                if(v.reverbSend){bus[f].wetL+=l;bus[f].wetR+=r;}
+            }
+            v.attr.envx=int16_t(v.envLevel);
+            v.lastOutX=SaturateS16(sample);
+        }
+        if(mixer==2 || mixer==3) {
+            __atomic_fetch_add(&spanVoices,direct,__ATOMIC_RELAXED);
+            __atomic_fetch_add(&flatVoices,flatCount,__ATOMIC_RELAXED);
+        }
+        __atomic_fetch_add(&blockVoices,direct,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&blockSilent,silent,__ATOMIC_RELAXED);
+    }
+#endif
+    // Iterate the residual voices only. A hole still disconnects PMON.
+    const unsigned residual=((1u<<kNumVoices)-1) & ~frozenVoices;
+#if defined(SH_STAGE11A_TRACEFIX) && defined(SH_SPU_ROOM_GROUP)
+    // All voices have been rendered in order or are known silent. No
+    // residual RAM readers, XA or sweeps may interleave this output pass.
+    if((requested==8 || requested==9) && room && shortRoom && mixed && !residual && !m_muted &&
+       !(frameCount&3) && !(m_reverb.GroupPhase()&3) &&
+       m_masterVolModeL==SPU_VOICE_DIRECT16 && m_masterVolModeR==SPU_VOICE_DIRECT16) {
+        m_curMasterVolL=int32_t(m_masterVolL)*2;
+        m_curMasterVolR=int32_t(m_masterVolR)*2;
+        // Preserve the shared noise state on every handoff. With a zero
+        // fractional increment and no clock edge, the counter is affine.
+        const unsigned level=(0x8000u>>((m_noiseClock&63u)>>2))<<16;
+        const unsigned step=(m_noiseCount&0xffffu)>=210?0x20000u:0x10000u;
+        if(!(m_noiseClock&3) && m_noiseCount<level && step*frameCount<level-m_noiseCount)
+            m_noiseCount+=step*frameCount;
+        else for(int f=0;f<frameCount;f++)StepSharedNoise();
+        const bool eight=requested==9 && !(frameCount&7) && !(m_reverb.GroupPhase()&7)
+                         && !(m_reverb.GetCurrentAddress()&3);
+        const int stride=eight?8:4;
+        for(int f=0;f<frameCount;f+=stride) {
+            int32_t l[8],r[8],wl=0,wr=0;
+            for(int j=0;j<stride;j++) {
+                wl+=SaturateS16(bus[f+j].wetL);
+                wr+=SaturateS16(bus[f+j].wetR);
+            }
+            if(eight)m_reverb.ProcessRoomEight(m_ram,kSpuRamSize,wl>>3,wr>>3,l,r);
+            else m_reverb.ProcessRoomGroup(m_ram,kSpuRamSize,wl>>2,wr>>2,l,r);
+            if(outInterleavedLR)for(int j=0;j<stride;j++) {
+                const int a=SaturateS16(bus[f+j].l+l[j]);
+                const int b=SaturateS16(bus[f+j].r+r[j]);
+                outInterleavedLR[2*(f+j)]=SaturateS16((int64_t(a)*m_curMasterVolL)>>15);
+                outInterleavedLR[2*(f+j)+1]=SaturateS16((int64_t(b)*m_curMasterVolR)>>15);
+            }
+        }
+        if(eight)__atomic_fetch_add(&octetFrames,frameCount,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&groupFrames,frameCount,__ATOMIC_RELAXED);
+    } else
+#endif
     for (int f = 0; f < frameCount; ++f)
     {
 #if defined(SH_3DS_GAME) && !defined(SH_STAGE11A_LIFETIME)
@@ -1542,19 +2031,12 @@ void SPUCore::RenderFrames(int16_t* outInterleavedLR, int frameCount, SplitOutpu
         // StepSharedNoise()/IsNoiseGeneratorImplemented().
         StepSharedNoise();
 
-        int64_t mixL = 0;
-        int64_t mixR = 0;
-        int64_t reverbInL = 0;
-        int64_t reverbInR = 0;
-        int32_t prevVoiceOutX = 0; // VxOUTX(x-1) for PMON; voice 0 has no predecessor
-
-        for (int vi = 0; vi < kNumVoices; ++vi)
-        {
-            if (frozenVoices & (1u << vi))
-            {
-                prevVoiceOutX = 0;
-                continue;
-            }
+        int64_t mixL=mixed?bus[f].l:0, mixR=mixed?bus[f].r:0;
+        int64_t reverbInL=mixed?bus[f].wetL:0, reverbInR=mixed?bus[f].wetR:0;
+        int32_t prevVoiceOutX=0;
+        for(unsigned mask=residual;mask;mask&=mask-1) {
+            const int vi=__builtin_ctz(mask);
+            if(((1u<<vi)>>1)&frozenVoices)prevVoiceOutX=0;
             SPUVoiceState& v = m_voices[vi];
 #if defined(SH_STAGE11A_TRACEFIX)
             if (silentAdvanceVoices & (1u << vi))
@@ -1697,10 +2179,16 @@ void SPUCore::RenderFrames(int16_t* outInterleavedLR, int frameCount, SplitOutpu
 #if defined(SH_3DS_GAME) && !defined(SH_STAGE11A_LIFETIME)
         uint64_t profile_reverb = f == profile_frame ? game_prof_clock() : 0;
 #endif
-        m_reverb.Process(m_ram, kSpuRamSize,
-                         SaturateS16(static_cast<int32_t>(reverbInL)),
-                         SaturateS16(static_cast<int32_t>(reverbInR)),
-                         &reverbOutL, &reverbOutR);
+        const int32_t wetL=SaturateS16(static_cast<int32_t>(reverbInL));
+        const int32_t wetR=SaturateS16(static_cast<int32_t>(reverbInR));
+#if defined(SH_STAGE11A_TRACEFIX) && defined(SH_SPU_ROOM_SPECIALIZATION)
+        if(room && shortRoom)
+            m_reverb.ProcessRoomLite(m_ram,kSpuRamSize,wetL,wetR,&reverbOutL,&reverbOutR);
+        else if(room)
+            m_reverb.ProcessRoom(m_ram,kSpuRamSize,wetL,wetR,&reverbOutL,&reverbOutR);
+        else
+#endif
+            m_reverb.Process(m_ram,kSpuRamSize,wetL,wetR,&reverbOutL,&reverbOutR);
 #if defined(SH_3DS_GAME) && !defined(SH_STAGE11A_LIFETIME)
         if (f == profile_frame) game_prof_audio_add(GP_SPU_REVERB,
             (game_prof_clock() - profile_reverb) * frameCount);

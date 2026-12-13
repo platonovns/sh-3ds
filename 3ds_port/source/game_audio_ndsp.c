@@ -20,9 +20,16 @@ static struct { uint32_t starves,dropped,rendered; } s11_health[2];
 #ifndef SH_STAGE11A_SPU_CORE
 #define SH_STAGE11A_SPU_CORE (-2)
 #endif
+extern bool game3ds_is_new;
+static int spu_core;
+static uint32_t main_tid, main_wait,contention;
+unsigned ab_audio_wait(void) {
+    return __atomic_exchange_n(&main_wait,0,__ATOMIC_RELAXED);
+}
 static LightLock core_lock;
 static LightEvent wake;
 static Thread worker;
+int game_spu_affinity(void){return worker?spu_core:-1;}
 static ndspWaveBuf buffers[BLOCKS];
 static int16_t *pcm;
 static uint32_t running, paused, started, rendered, nonzero, peak, starved, max_render_us;
@@ -32,7 +39,7 @@ static aptHookCookie apt_cookie;
 static uint32_t hook_installed;
 static uint32_t audio_initialized;
 int32_t game_audio_output_ready(void) { return started && pcm!=NULL; }
-uint32_t game_audio_lifecycle_paused(void) {return (__atomic_load_n(&paused,__ATOMIC_ACQUIRE)&2u)!=0;}
+uint32_t game_audio_lifecycle_paused(void) {return (__atomic_load_n(&paused,__ATOMIC_ACQUIRE)&(2u|4u|8u))!=0;}
 #if defined(SH_STAGE11A_LIFETIME)
 void stage11a_lifetime_audio(uint32_t out[LT_AUDIO_WORDS])
 {
@@ -58,7 +65,19 @@ void game_audio_lock(void) {
 #if defined(SH_STAGE11A)
     uint64_t start=stage11a_perf_active() && game_prof_enabled?svcGetSystemTick():0;
 #endif
+    uint64_t ab_start=game_prof_begin();
     LightLock_Lock(&core_lock);
+    if(ab_start) {
+        uint32_t elapsed=svcGetSystemTick()-ab_start;
+        if(elapsed>SYSCLOCK_ARM11/100000) {
+            uint32_t tid=0;
+            svcGetThreadId(&tid,CUR_THREAD_HANDLE);
+            if(tid==main_tid) {
+                __atomic_fetch_add(&main_wait,elapsed,__ATOMIC_RELAXED);
+                if(elapsed>SYSCLOCK_ARM11/1000)__atomic_fetch_add(&contention,1,__ATOMIC_RELAXED);
+            }
+        }
+    }
 #if defined(SH_STAGE11A)
     if(start) {
         uint64_t elapsed=svcGetSystemTick()-start;
@@ -68,6 +87,135 @@ void game_audio_lock(void) {
 #endif
 }
 void game_audio_unlock(void) { LightLock_Unlock(&core_lock); }
+// One producer owns NDSP, the ring and all submission counters. The
+// assistant claims a contiguous prefix of a sequential SPU block. A queued job may
+// expire, a claimed job must finish (the emulated voices are stateful).
+enum { IDLE, OFFER, CLAIMED, DONE, EXIT_JOB };
+static Thread assistant;
+static LightEvent request,complete;
+static unsigned job,share,remote,expired,slow,disabled;
+static unsigned drawing,portion,remote_frames,full_blocks,stretch;
+void game_audio_draw_window(unsigned active){__atomic_store_n(&drawing,active,__ATOMIC_RELEASE);}
+static int16_t *target;
+static u32 original,granted;
+static Result get_rc=-1,set_rc=-1,verify_rc=-1;
+static unsigned changed_budget;
+void game_audio_share(unsigned on){__atomic_store_n(&share,on,__ATOMIC_RELEASE);}
+void game_audio_share_stats(unsigned data[8]) {
+    data[0]=__atomic_load_n(&remote,__ATOMIC_RELAXED);
+    data[1]=__atomic_load_n(&expired,__ATOMIC_RELAXED);
+    data[2]=__atomic_load_n(&slow,__ATOMIC_RELAXED);
+    data[3]=__atomic_load_n(&disabled,__ATOMIC_RELAXED);
+    data[4]=__atomic_load_n(&remote_frames,__ATOMIC_RELAXED);
+    data[5]=__atomic_load_n(&full_blocks,__ATOMIC_RELAXED);
+    data[6]=__atomic_load_n(&stretch,__ATOMIC_RELAXED);
+    data[7]=__atomic_load_n(&contention,__ATOMIC_RELAXED);
+}
+static unsigned created;
+void game_audio_share_report(FILE *out) {
+    fprintf(out,"syscore_get=%08x\nsyscore_before=%u\nsyscore_set=%08x\nsyscore_check=%08x\nsyscore_after=%u\nsyscore_created=%u\nsyscore_frames_per_job=128_256_or_512\n",
+        (unsigned)get_rc,(unsigned)original,(unsigned)set_rc,(unsigned)verify_rc,(unsigned)granted,created);
+}
+static void assist(void *unused) {
+    (void)unused;
+    for(;;) {
+        LightEvent_Wait(&request);
+        unsigned expected=OFFER;
+        if(!__atomic_compare_exchange_n(&job,&expected,CLAIMED,0,__ATOMIC_ACQUIRE,__ATOMIC_ACQUIRE)) {
+            if(expected==EXIT_JOB)return;
+            continue;
+        }
+        game_spu_render(target,portion);
+        __atomic_store_n(&job,DONE,__ATOMIC_RELEASE);
+        LightEvent_Signal(&complete);
+    }
+}
+static void start_assist(void) {
+    if(game3ds_is_new)return;
+    get_rc=APT_GetAppCpuTimeLimit(&original);
+    if(R_FAILED(get_rc))return;
+    if(original<30) {
+        set_rc=APT_SetAppCpuTimeLimit(30);
+        changed_budget=R_SUCCEEDED(set_rc);
+    }
+    verify_rc=APT_GetAppCpuTimeLimit(&granted);
+    if(R_FAILED(verify_rc) || granted<25)return;
+    LightEvent_Init(&request,RESET_ONESHOT);
+    LightEvent_Init(&complete,RESET_ONESHOT);
+    assistant=threadCreate(assist,NULL,32*1024,0x19,1,false);
+    created=assistant!=NULL;
+}
+static void render_block(int16_t *out,unsigned depth) {
+    // The local path supplies the estimate. Probe it at least every
+    // eighth block. Never infer CPU time from elapsed syscore time.
+    static unsigned cost,cooldown,last_stall,last_starve;
+    // Keep diagnostic totals independent from retry policy. On hardware
+    // three isolated stalls used to disable all later rooms in a session.
+    static unsigned rest,probation,failures;
+    if(rest && !--rest)__atomic_store_n(&disabled,0,__ATOMIC_RELAXED);
+    if(!assistant || !__atomic_load_n(&share,__ATOMIC_ACQUIRE) ||
+       __atomic_load_n(&disabled,__ATOMIC_RELAXED)) {
+        game_spu_render(out,BLOCK_FRAMES);
+        return;
+    }
+    unsigned stalls=__atomic_load_n(&contention,__ATOMIC_RELAXED);
+    unsigned empty=__atomic_load_n(&starved,__ATOMIC_RELAXED);
+    if(stalls!=last_stall || empty!=last_starve)cooldown=40;
+    else if(cooldown)--cooldown;
+    last_stall=stalls;last_starve=empty;
+    unsigned draw=__atomic_load_n(&drawing,__ATOMIC_ACQUIRE);
+    unsigned expand=!probation && !cooldown && depth>=3 && cost && cost<SYSCLOCK_ARM11/200 &&
+                    ((rendered/BLOCK_FRAMES)&7u);
+    uint64_t t=svcGetSystemTick();
+    if(depth>=(probation?3u:2u) && (draw || expand)) {
+        // Full blocks only for light scenes, during drawing, with
+        // a measured margin below the 3.48ms nominal CPU allowance.
+        portion=probation?BLOCK_FRAMES/4:(expand && draw && cost<SYSCLOCK_ARM11/440)?BLOCK_FRAMES:BLOCK_FRAMES/2;
+        target=out;
+        __atomic_store_n(&job,OFFER,__ATOMIC_RELEASE);
+        LightEvent_Signal(&request);
+        // DONE is published before its event. A timed-out wait may
+        // observe DONE just before the worker signals, leaving one stale
+        // wakeup for the next offer. Only a genuine timeout can cancel it.
+        while(!LightEvent_WaitTimeout(&complete,2000000) &&
+              __atomic_load_n(&job,__ATOMIC_ACQUIRE)==OFFER) {
+            if(svcGetSystemTick()-t>=SYSCLOCK_ARM11/500)break;
+        }
+        unsigned expected=OFFER;
+        if(!__atomic_compare_exchange_n(&job,&expected,IDLE,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+            while(__atomic_load_n(&job,__ATOMIC_ACQUIRE)!=DONE)LightEvent_Wait(&complete);
+            __atomic_fetch_add(&remote,1,__ATOMIC_RELAXED);
+            __atomic_fetch_add(&remote_frames,portion,__ATOMIC_RELAXED);
+            if(!draw)__atomic_fetch_add(&stretch,1,__ATOMIC_RELAXED);
+            if(portion==BLOCK_FRAMES)__atomic_fetch_add(&full_blocks,1,__ATOMIC_RELAXED);
+            uint64_t delay=svcGetSystemTick()-t;
+            if(delay>SYSCLOCK_ARM11/120)cooldown=40;
+            if(delay>SYSCLOCK_ARM11/60) {
+                __atomic_fetch_add(&slow,1,__ATOMIC_RELAXED);
+                if(failures<4)++failures;
+                rest=43u<<failures;
+                probation=32;
+                __atomic_store_n(&disabled,1,__ATOMIC_RELAXED);
+            } else if(probation && delay<=SYSCLOCK_ARM11/120) {
+                if(!--probation)failures=0;
+            }
+            // The producer finishes the second half at normal priority.
+            // No lock spans the scheduling boundary between the two cores.
+            if(portion<BLOCK_FRAMES)game_spu_render(out+portion*2,BLOCK_FRAMES-portion);
+            return;
+        }
+        cooldown=40;
+        __atomic_fetch_add(&expired,1,__ATOMIC_RELAXED);
+        rest=probation?172:43;
+        probation=32;
+        __atomic_store_n(&disabled,1,__ATOMIC_RELAXED);
+    }
+    t=svcGetSystemTick();
+    game_spu_render(out,BLOCK_FRAMES);
+    uint64_t duration=svcGetSystemTick()-t;
+    unsigned sample=duration>SYSCLOCK_ARM11/50?SYSCLOCK_ARM11/50:(unsigned)duration;
+    cost=sample>cost?sample:(7*cost+sample)/8;
+}
 static void audio_thread(void *unused)
 {
     (void)unused;
@@ -87,7 +235,7 @@ static void audio_thread(void *unused)
                 if(b->status!=NDSP_WBUF_FREE && b->status!=NDSP_WBUF_DONE)break;
                 uint64_t audit=game_cpu_audit_begin(GCPU_SPU);
                 uint64_t start=svcGetSystemTick();
-                game_spu_render(b->data_pcm16,BLOCK_FRAMES);
+                render_block(b->data_pcm16,queued);
 #if defined(SH_STAGE11A)
                 if(stage11a_perf_active() && game_prof_enabled)stage11a_perf_add(S11_RENDER,svcGetSystemTick()-start);
 #endif
@@ -140,6 +288,15 @@ static void set_pause_bit(uint32_t bit,uint32_t on)
     game_xa_pause(__atomic_load_n(&paused,__ATOMIC_ACQUIRE)!=0);
     LightEvent_Signal(&wake);
 }
+// Bit 4 belongs solely to the bounded width/audio trial. Both workers
+// skip computation while it is set. Normal and APT pause bits are preserved.
+void ab_audio_suspend(unsigned on) { set_pause_bit(4,on); }
+// Called with the START pause held. Bit 8 survives menu, APT and AB resumes.
+void game_audio_test_mode(unsigned mode)
+{
+    game_spu_bypass(mode!=0);
+    set_pause_bit(8,mode==2);
+}
 void game_audio_pause(uint32_t on)
 {
     if(on)pause_requests++;else resume_requests++;
@@ -158,6 +315,7 @@ static void apt_callback(APT_HookType type,void *unused)
 }
 int32_t game_audio_init(void)
 {
+    svcGetThreadId(&main_tid,CUR_THREAD_HANDLE);
     LightLock_Init(&core_lock);LightEvent_Init(&wake,RESET_ONESHOT);
     game_spu_init();
     int32_t xa_result=game_xa_thread_init();audio_initialized=1;
@@ -173,8 +331,14 @@ int32_t game_audio_init(void)
     ndspChnSetRate(0,44100.0f);ndspChnSetFormat(0,NDSP_FORMAT_STEREO_PCM16);
     float mix[12]={1.0f,1.0f};ndspChnSetMix(0,mix);
     for(unsigned i=0;i<BLOCKS;i++){buffers[i].data_pcm16=pcm+i*BLOCK_FRAMES*2;buffers[i].nsamples=BLOCK_FRAMES;}
+    start_assist();
     started=running=1;ndspSetCallback(callback,NULL);
-    worker=threadCreate(audio_thread,NULL,32*1024,0x18,SH_STAGE11A_SPU_CORE,false);
+    spu_core=game3ds_is_new ? SH_STAGE11A_SPU_CORE : -2;
+    worker=threadCreate(audio_thread,NULL,32*1024,0x18,spu_core,false);
+    if(!worker && spu_core!=-2) {
+        spu_core=-2;
+        worker=threadCreate(audio_thread,NULL,32*1024,0x18,spu_core,false);
+    }
     if(!worker){game_audio_shutdown();init_result=-2;game_xa_disable_output();return init_result;}
     ever_started=1;
     aptHook(&apt_cookie,apt_callback,NULL);hook_installed=1;
@@ -185,6 +349,12 @@ void game_audio_shutdown(void)
     if(hook_installed){aptUnhook(&apt_cookie);hook_installed=0;}
     __atomic_store_n(&running,0,__ATOMIC_RELEASE);LightEvent_Signal(&wake);
     if(worker){threadJoin(worker,UINT64_MAX);threadFree(worker);worker=NULL;}
+    if(assistant) {
+        __atomic_store_n(&job,EXIT_JOB,__ATOMIC_RELEASE);
+        LightEvent_Signal(&request);
+        threadJoin(assistant,UINT64_MAX);threadFree(assistant);assistant=NULL;
+    }
+    if(changed_budget && original>=5)APT_SetAppCpuTimeLimit(original);
     game_xa_thread_shutdown();
     if(started){saved_dropped=ndspGetDroppedFrames();ndspSetCallback(NULL,NULL);ndspChnWaveBufClear(0);ndspChnReset(0);ndspExit();started=0;}
     if(pcm){linearFree(pcm);pcm=NULL;}
@@ -195,7 +365,7 @@ void stage11a_audio_report(FILE *out)
 {
     fprintf(out,"stage11a_audio_window_schema=rendered_frames,queue_starves,ndsp_dropped_frames\n"
         "stage11a_spu_requested_core=%d\nstage11a_audio_window=%lu,%lu,%lu\n",
-        SH_STAGE11A_SPU_CORE,
+        spu_core,
         (unsigned long)(s11_health[1].rendered-s11_health[0].rendered),
         (unsigned long)(s11_health[1].starves-s11_health[0].starves),
         (unsigned long)(s11_health[1].dropped-s11_health[0].dropped));

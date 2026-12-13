@@ -120,7 +120,7 @@ Thread __wrap_threadCreate(ThreadFunc entry,void *arg,size_t stack,int priority,
 }
 void game_cpu_audit_enter(unsigned thread)
 {
-#if defined(SH_PLAYTEST)
+#if defined(SH_PLAYTEST) && !defined(SH_3DS_GAME)
     (void)thread;
 #else
     if(thread>=GCPU_THREADS)return;
@@ -184,6 +184,11 @@ void game_cpu_audit_init(unsigned detailed)
     budget_result=APT_GetAppCpuTimeLimit(&budget);
     luma_result=svcGetSystemInfo(&luma_version,0x10000,0);
     s64 detect=0;kext_result=svcGetSystemInfo(&detect,0x20000,0);
+#if defined(SH_PLAYTEST) && defined(SH_3DS_GAME)
+    // Passive inventory only. No supervisor calls or permission probes.
+    game_cpu_audit_enter(GCPU_MAIN);
+    return;
+#endif
     FILE *f=fopen("sdmc:/3ds/silenthill/stage10_cpu_audit.txt","rb");
     if(f) {
         char token[16]={0};size_t n=fread(token,1,sizeof(token)-1,f);fclose(f);
@@ -245,7 +250,12 @@ void game_cpu_audit_report(FILE *out)
     if(!initialized)return;
     fprintf(out,"cpu_audit_schema=2\ncpu_timing_basis=ELAPSED_INCLUDING_PREEMPTION_AND_BLOCKING\n"
         "cpu_scheduled_thread_ticks=UNAVAILABLE_STANDARD_3DS_SVC\ncpu_core_idle_ticks=UNAVAILABLE_STANDARD_3DS_SVC\n"
-        "cpu_affinity_policy=UNCHANGED\ncpu_budget_policy=UNCHANGED\ncpu_detailed=%lu\ncpu_marker=%d\n"
+#if defined(SH_PLAYTEST) && defined(SH_3DS_GAME)
+        "cpu_affinity_policy=SEE_SYSCORE_CREATED\ncpu_budget_policy=SNAPSHOT_BEFORE_AUDIO\n"
+#else
+        "cpu_affinity_policy=UNCHANGED\ncpu_budget_policy=UNCHANGED\n"
+#endif
+        "cpu_detailed=%lu\ncpu_marker=%d\n"
         "cpu_model_result=0x%08lX\ncpu_new3ds=%u\ncpu_apt_budget_result=0x%08lX\ncpu_apt_budget_percent=%lu\n"
         "cpu_luma_result=0x%08lX\ncpu_luma_version=0x%08lX\n",
         (unsigned long)detailed_enabled,marker,(unsigned long)model_result,new3ds,
@@ -278,6 +288,7 @@ void game_cpu_audit_report(FILE *out)
     fprintf(out,"cpu_probe_requested=%d\n",probe_requested);
     if(probe_requested)for(unsigned i=0;i<4;i++)fprintf(out,"cpu_probe_%u=%u,%lu,%d,%u\n",i,
         (unsigned)((probe_mask>>i)&1),(unsigned long)__atomic_load_n(&probes[i].done,__ATOMIC_ACQUIRE),probes[i].core,probes[i].thread!=NULL);
+    if(!detailed_enabled)return;
     double wall=detailed_enabled?(svcGetSystemTick()-enabled_at)*1000.0/SYSCLOCK_ARM11:0;
     fprintf(out,"cpu_elapsed_window_ms=%.4f\ncpu_scope_schema=calls,elapsed_ms,peak_us\n",wall);
     for(unsigned i=0;i<GCPU_SCOPES;i++) {

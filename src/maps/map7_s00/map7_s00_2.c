@@ -390,6 +390,21 @@ void func_800D1604(void) // 0x800D1604
     s32              temp;
     s_func_800D1604* ptr;
 
+#ifdef SH_3DS_GAME
+    /* The two trail sprites read a single previous display page, including
+     * the dialogue. Replaying a left-eye capture into the right eye doubles
+     * both Harry and the text. Keep the original trail in mono only and
+     * retain the independent fade tiles and event timing in both modes. */
+    extern float stereo_strength;
+    extern void Game3ds_FramebufferCapture(void);
+    const int trailParts = stereo_strength > 0.0f ? 0 : 2;
+    if (trailParts)
+    {
+        Game3ds_FramebufferCapture();
+    }
+#else
+    const int trailParts = 2;
+#endif
     ptr = PSX_SCRATCH;
 
     ptr->field_18 = g_ActiveBufferIdx;
@@ -426,7 +441,7 @@ void func_800D1604(void) // 0x800D1604
 
     ptr->field_0 = (SPRT*)GsOUT_PACKET_P;
 
-    for (j = 0; j < 2; j++)
+    for (j = 0; j < trailParts; j++)
     {
         setRGBC0(ptr->field_0, 0x80, 0x80, 0x80, PRIM_RECT | RECT_BLEND | RECT_TEXTURE);
         setXY0Fast(ptr->field_0, ((j) << 8) - 160, -112);

@@ -22,6 +22,7 @@
 #include "game_stage6_input.h"
 #include "game_texture_decode.h"
 #include "game_feedback.h"
+#include "psx_readback_region.h"
 #include "psx_game_pixel.h"
 #include "psx_game_pixel.h"
 #include "render_3ds.h"
@@ -29,6 +30,7 @@
 #include "game_card_image.h"
 #include "game_lower_policy.h"
 extern void game_card_set_initial(unsigned card);
+extern void game_card_path(char path[64]);
 extern int Game3ds_CardChange(unsigned card);
 #include "game_stage7_input.h"
 #include "game_audio.h"
@@ -118,13 +120,22 @@ void game3ds_feedback_capture(uint32_t width,uint32_t height)
     feedback_generation++;
     feedback_color=feedback_staged_color=UINT32_MAX;
 }
+static unsigned old_page_pixels;
+void game3ds_feedback_page(unsigned width,unsigned height,uint16_t *out,unsigned w,unsigned h,unsigned margin)
+{
+    game3ds_feedback_capture(width,height);
+    uint64_t start=game_prof_begin();
+    psx_page_from_native(feedback_words+margin,400,margin?w:width,height,out,1024,w,h);
+    old_page_pixels+=w*h;
+    ab_add(AB_FEEDBACK,start);
+}
 static uint32_t heap_used, heap_free, linear_free, linear_min;
 static uint32_t heap_peak;
 static int32_t player_x, player_z, player_yaw;
 static uint32_t player_state, pad_held, control_changes;
 static uint32_t sys_step0, sys_step1, map_event;
 static uint32_t current_map, current_room, control_disabled;
-static int lower_owns;
+static int lower_owns,lower_force=1;
 static unsigned lower_start_active;
 static PrintConsole *lower_console_instance;
 static void lower_console_bind(void)
@@ -167,6 +178,11 @@ static volatile unsigned hardware_suspended;
 static int hardware_foreground(void)
 {return !hardware_suspended && aptIsActive() && !aptShouldJumpToHome();}
 static bool hp_led_ready;
+static int old_recording;
+bool game3ds_is_new;
+int old_geometry, old_light;
+static Result model_result;
+extern u32 __ctru_heap_size;
 static int hp_led_bucket = -1;
 static unsigned hp_led_resume;
 static const uint8_t hp_led_colors[8][3] = {
@@ -178,7 +194,11 @@ static void hp_led_set(int bucket)
     if(!hp_led_ready || (bucket==hp_led_bucket && !hp_led_resume))return;
     if(!hardware_foreground()){hp_led_resume=1;return;}
     int from=hp_led_bucket<0?7:hp_led_bucket,to=bucket<0?7:bucket;
+#ifdef SH_MCU_COMMON
+    MCU_InfoLedPattern pattern={.animation={1,1,0xff,0}};
+#else
     InfoLedPattern pattern={0};pattern.delay=1;pattern.smoothing=1;pattern.loopDelay=0xff;
+#endif
     for(unsigned i=0;i<32;i++) {
         unsigned n=i<8?i+1:8;
         pattern.redPattern[i]=(hp_led_colors[from][0]*(8-n)+hp_led_colors[to][0]*n+4)/8;
@@ -203,8 +223,9 @@ static unsigned route_count;
 typedef struct { uint32_t kind,id,offset,count; } SkippedMedia;
 static SkippedMedia skipped_media[128];
 static unsigned skipped_count,skipped_overflow;
+#include "room_control.inc"
 void game3ds_map_observe(uint32_t map,uint32_t room,int32_t health,uint32_t disabled)
-{ current_map=map; current_room=room; player_health=health; control_disabled=disabled; }
+{ current_map=map; current_room=room; player_health=health; control_disabled=disabled; room_scope(map,room); }
 void game3ds_hp_observe(uint32_t valid, int32_t health)
 {
     if(game_hp_indicator!=1 || !valid)hp_led_off();
@@ -342,11 +363,72 @@ static bool texture_reuse_unpinned(unsigned slot,GameTextureDecode *decode)
     textures[slot]=textures[victim];textures[victim]=NULL;
     return render3ds_texture_update_tiles(textures[slot],decode,0,0,32,32);
 }
+// The indexed page at X=0 has its CLUT on line zero, outside both
+// retained displays. Direct page 0x10d starts at X=832 and wraps at U=192.
+// Bound every use of a key before room_flatten rewrites the face lists.
+static void include_uv(const Render3dsVertex *v,unsigned *l,unsigned *t,unsigned *r,unsigned *b)
+{
+    int x=(int)(v->u*256),y=(int)((1-v->v)*256);
+    x=x<0?0:x>255?255:x;y=y<0?0:y>255?255:y;
+    // One texel on either side for sample rounding. PICA clamps at the edge.
+    unsigned x0=(x?x-1:0)/8,y0=(y?y-1:0)/8;
+    unsigned x1=(x<255?x+1:255)/8+1,y1=(y<255?y+1:255)/8+1;
+    if(x0<*l)*l=x0;
+    if(y0<*t)*t=y0;
+    if(x1>*r)*r=x1;
+    if(y1>*b)*b=y1;
+}
+static int update_page_window(unsigned slot,unsigned page)
+{
+    unsigned l=32,t=32,r=0,b=0,kind=0;
+    for(unsigned i=0;i<draw_count;i++) {
+        const struct GameDraw *d=draws+i;
+        if(!d->textured || d->page!=page || d->clut)continue;
+        kind|=d->textured;
+        if(d->textured==2) {
+            unsigned node=d->first;
+            for(unsigned j=0;j<d->primitives;j++,node=room_list[node].next)
+                for(unsigned k=0;k<4;k++)
+                    include_uv(room_vbo+room_list[node].base+k,&l,&t,&r,&b);
+        } else {
+            for(unsigned j=0;j<d->count;j++)
+                include_uv(staging_vertices+d->first+j,&l,&t,&r,&b);
+        }
+    }
+    GameTextureEntry *e=cache.entries+slot;
+    if(l>=r || t>=b)return 0;
+    old_feedback_window(page,kind,l|(t<<8)|(r<<16)|(b<<24));
+    if(l<e->tx0)l=e->tx0;
+    if(t<e->ty0)t=e->ty0;
+    if(r>e->tx1)r=e->tx1;
+    if(b>e->ty1)b=e->ty1;
+    if(l>=r || t>=b)return 1;
+    // Only the wrapped tail of 0x10d aliases a display. Page zero
+    // packs four texels per word. Keep the dirty union until all tiles
+    // are refreshed, including those outside the current camera view.
+    if(!page)old_feedback_crop(l*2,t*8,(r-l)*2,(b-t)*8);
+    else if(r>24) {
+        unsigned start=l>24?l:24;
+        old_feedback_crop((start-24)*8,t*8,(r-start)*8,(b-t)*8);
+    }
+    GameTextureDecode decode;
+    if(!game_texture_decode_init(&decode,&vram,page,0) ||
+       !render3ds_texture_update_tiles(textures[slot],&decode,l,t,r,b))
+        game3ds_halt(433,"feedback tile update",slot);
+    render3ds_texture_psx_coverage(textures[slot],decode.coverage);
+    render3ds_texture_linear(textures[slot],false);
+    if(l==e->tx0 && t==e->ty0 && r==e->tx1 && b==e->ty1)e->dirty=false;
+    cache.uploads++;
+    return 1;
+}
 static Render3dsTexture *texture_for(struct GameDraw *d)
 {
     if(d->page==GAME_FEEDBACK_PAGE) {
         if(!feedback_texture)feedback_texture=render3ds_texture_create_rows(512,256,feedback_row,&d->clut,NULL,NULL);
-        else if(feedback_color!=d->clut && !render3ds_texture_update_rows(feedback_texture,feedback_row,&d->clut))
+        else if(feedback_color!=d->clut &&
+                !(d->clut==0x808080 && render3ds_texture_update_feedback(feedback_texture,feedback_words,
+                                                                         feedback_width,feedback_height)) &&
+                !render3ds_texture_update_rows(feedback_texture,feedback_row,&d->clut))
             game3ds_halt(461,"native feedback upload",d->clut);
         if(!feedback_texture)game3ds_halt(461,"native feedback allocation",0);
         feedback_color=d->clut;render3ds_texture_psx_coverage(feedback_texture,3);
@@ -366,7 +448,10 @@ static Render3dsTexture *texture_for(struct GameDraw *d)
         game3ds_halt(432,"simultaneous pinned textures",required);
     }
     if (upload) {
+        if(old_room_feedback && (d->page==0 || d->page==0x10d) && !d->clut && textures[slot] &&
+           update_page_window((unsigned)slot,d->page))return textures[slot];
         GameTextureDecode decode;
+        old_feedback_texture(d->page,d->clut);
         if(!game_texture_decode_init(&decode,&vram,d->page,d->clut))game3ds_halt(433,"game texture metadata",d->page);
         if (!textures[slot]) {
             bool reused=false;
@@ -523,6 +608,7 @@ void game_fmv_platform_begin(void)
     hp_led_off();
     game3ds_gpu_sync();
     render3ds_wait_idle();
+    render3ds_stereo_off();
     lower_console();consoleClear();gfxFlushBuffers();
 }
 void game_fmv_platform_end(uint64_t began)
@@ -541,8 +627,31 @@ static uint32_t clock_units(uint32_t frequency)
 uint32_t game3ds_vblank_clock(void) { return clock_units(60); }
 uint32_t game3ds_hblank_clock(void) { return clock_units(15780); }
 uint32_t game3ds_q12_clock(void) { return clock_units(4096); }
-static unsigned fps_limit=60,title_request,control_mode=GAME_CONTROL_HYBRID;
+static unsigned fps_limit=60,title_request;
+unsigned control_mode=GAME_CONTROL_HYBRID;
+unsigned camera_mode,camera_sensitivity=2,run_mode,camera_invert;
+unsigned game3ds_camera_mode(void) { return camera_mode; }
+unsigned game3ds_camera_sensitivity(void) { return camera_sensitivity; }
+unsigned game3ds_run_mode(void) { return run_mode; }
+static void camera_settings_load(void)
+{
+    const char *paths[]={"sdmc:/3ds/silenthill/camera.cfg", "sdmc:/3ds/silenthill/camera.bak"};
+    for(unsigned i=0;i<2;i++) {
+        FILE *f=fopen(paths[i],"rb"); unsigned mode,sensitivity=2,run=0; char extra,version[16];
+        if(!f)continue;
+        int n=fscanf(f,"%15s\nmode=%u\n",version,&mode);
+        if(n==2 && !strcmp(version,"SHCAM2"))n+=fscanf(f,"sensitivity=%u\nrun=%u\n",&sensitivity,&run);
+        int end=fscanf(f," %c",&extra); fclose(f);
+        if(((n==2 && !strcmp(version,"SHCAM1")) || (n==4 && !strcmp(version,"SHCAM2"))) && end==EOF && mode<=3 && sensitivity<5 && run<4) {
+            camera_mode=mode;camera_sensitivity=sensitivity;run_mode=run;return;
+        }
+    }
+}
 unsigned game_overlay_mode,game_text_style;
+#include "text_options.h"
+unsigned game_reticle;
+unsigned game_subtitles=1,game_text_context,game_text_preview;
+TextOptions game_text[2]={{TEXT_SCREEN,0,0},{TEXT_SCREEN,0,0}};
 unsigned game_lower_brightness=4,game_card_number=1,game_map_invert=0;
 static unsigned settings_error;
 #if defined(SH_CPU_AUDIT_RECORDER) && !defined(SH_PLAYTEST)
@@ -578,15 +687,26 @@ static int settings_load_one(const char *path)
 {
     FILE *f=fopen(path,"rb");
     if(!f)return 0;
-    unsigned mode,fps,overlay=0,style=0,cursor=0,brightness=5,lower=0,card=1,hp=1,ammo=1,invert=1,hud_invert=0,auto_lcd=1,map_invert=0,map_enabled=1,old_culling=0;char extra;
+    unsigned mode,fps,overlay=0,style=0,cursor=0,brightness=5,lower=0,card=1,hp=1,ammo=1,invert=1,hud_invert=0,auto_lcd=1,map_invert=0,map_enabled=1,old_culling=0,subtitles=1,reticle=0;char extra;
+    TextOptions tx[2]={{TEXT_SCREEN,0,0},{TEXT_SCREEN,0,0}};
     char version[16]={0};
     int fields=fscanf(f,"%15s\nmode=%u\nfps=%u\n",version,&mode,&fps);
     if(fields==3 && !strcmp(version,"SH3DS6"))
         fields+=fscanf(f,"overlay=%u\nstyle=%u\nbrightness=%u\ncard=%u\nhp=%u\nammo=%u\n",&overlay,&style,&brightness,&card,&hp,&ammo);
     if(fields==3 && !strcmp(version,"SH3DS8"))
         fields+=fscanf(f,"overlay=%u\nstyle=%u\nbrightness=%u\ncard=%u\nhp=%u\nammo=%u\nauto_lcd=%u\nmap_invert=%u\n",&overlay,&style,&brightness,&card,&hp,&ammo,&auto_lcd,&map_invert);
-    if(fields==3 && (!strcmp(version,"SH3DS9") || !strcmp(version,"SH3DS10")))
+    if(fields==3 && (!strcmp(version,"SH3DS9") || !strcmp(version,"SH3DS10") || !strcmp(version,"SH3DS11") || !strcmp(version,"SH3DS12") || !strcmp(version,"SH3DS13")))
         fields+=fscanf(f,"overlay=%u\nstyle=%u\nbrightness=%u\ncard=%u\nhp=%u\nammo=%u\nauto_lcd=%u\nmap_invert=%u\nmap_enabled=%u\n",&overlay,&style,&brightness,&card,&hp,&ammo,&auto_lcd,&map_invert,&map_enabled);
+    int v13=!strcmp(version,"SH3DS13");
+    int v12=v13 || !strcmp(version,"SH3DS12");
+    if(fields==12 && (v12 || !strcmp(version,"SH3DS11")))
+        fields+=fscanf(f,"subtitles=%u\n",&subtitles);
+    if(fields==13 && v12) {
+        for(unsigned i=0;i<2;i++)
+            if(fscanf(f,"text=%u,%u,%u\n",&tx[i].depth,&tx[i].outline,&tx[i].frame)!=3 ||
+               tx[i].depth>8 || tx[i].outline>2 || tx[i].frame>2) {fclose(f);return 0;}
+    }
+    if(v13 && (fscanf(f,"reticle=%u\n",&reticle)!=1 || reticle>2)) {fclose(f);return 0;}
     /* Preserve the user's other preferences when downgrading from the
      * short-lived culling settings format; its last field is discarded. */
     if(fields==12 && !strcmp(version,"SH3DS10"))
@@ -600,9 +720,12 @@ static int settings_load_one(const char *path)
     if(fields==12 && (!strcmp(version,"SH3DS4") || !strcmp(version,"SH3DS5")))
         fields+=fscanf(f,"hud_invert=%u\n",&hud_invert);
     int trailing=fscanf(f," %c",&extra);fclose(f);
-    int v5=!strcmp(version,"SH3DS5"),v6=!strcmp(version,"SH3DS6"),v7=!strcmp(version,"SH3DS7"),v8=!strcmp(version,"SH3DS8"),v10=!strcmp(version,"SH3DS10"),v9=!strcmp(version,"SH3DS9") || v10;
-    if(((fields==3 && !strcmp(version,"SH3DS1")) || (fields==9 && (!strcmp(version,"SH3DS2") || v6)) || (fields==10 && v7) || (fields==11 && v8) || (fields==12 && ((v9 && !v10) || !strcmp(version,"SH3DS3"))) || (fields==13 && (!strcmp(version,"SH3DS4") || v5 || v10))) && trailing==EOF && mode<=GAME_CONTROL_HYBRID && (fps==30 || fps==60) && overlay<4 && style<4 && cursor<2 && ((v5 || v6 || v7 || v8 || v9) ? brightness>=((v8 || v9)?1u:2u) && brightness<=10 : brightness>=1 && brightness<=5) && lower<2 && card>=1 && card<=8 && hp<3 && ammo<(v9?3u:4u) && invert<2 && hud_invert<2 && auto_lcd<2 && (!(v8 || v9) || map_invert<2) && map_enabled<2 && old_culling<3) {
-        control_mode=mode;fps_limit=fps;game_overlay_mode=overlay;game_text_style=style;
+    int v5=!strcmp(version,"SH3DS5"),v6=!strcmp(version,"SH3DS6"),v7=!strcmp(version,"SH3DS7"),v8=!strcmp(version,"SH3DS8"),v10=!strcmp(version,"SH3DS10"),v11=v12 || !strcmp(version,"SH3DS11"),v9=!strcmp(version,"SH3DS9") || v10 || v11;
+    if(((fields==3 && !strcmp(version,"SH3DS1")) || (fields==9 && (!strcmp(version,"SH3DS2") || v6)) || (fields==10 && v7) || (fields==11 && v8) || (fields==12 && ((v9 && !v10 && !v11) || !strcmp(version,"SH3DS3"))) || (fields==13 && (!strcmp(version,"SH3DS4") || v5 || v10 || v11))) && trailing==EOF && mode<=GAME_CONTROL_HYBRID && (fps==30 || fps==60 || !fps) && overlay<4 && style<4 && cursor<2 && ((v5 || v6 || v7 || v8 || v9) ? brightness>=((v8 || v9)?1u:2u) && brightness<=10 : brightness>=1 && brightness<=5) && lower<2 && card>=1 && card<=8 && hp<3 && ammo<(v9?3u:4u) && invert<2 && hud_invert<2 && auto_lcd<2 && (!(v8 || v9) || map_invert<2) && map_enabled<2 && old_culling<3 && subtitles<2) {
+        game_subtitles=subtitles;
+        game_reticle=reticle;
+        memcpy(game_text,tx,sizeof(tx));
+        control_mode=mode;fps_limit=(fps || game3ds_is_new)?fps:30;game_overlay_mode=overlay;game_text_style=style;
         game_lower_brightness=(v5 || v6 || v7 || v8 || v9)?brightness:brightness*2;game_card_number=card;lower_auto=auto_lcd;
         game_hp_indicator=hp;game_ammo_display=v9?ammo:ammo==3?2:ammo==2?0:ammo;
         game_map_invert=(v8 || v9)?map_invert:0;game_map_enabled=map_enabled;
@@ -622,19 +745,130 @@ static void settings_save(void)
     const char *temp="sdmc:/3ds/silenthill/native_settings.tmp";
     const char *backup="sdmc:/3ds/silenthill/native_settings.bak";
     FILE *f=fopen(temp,"wb");if(!f){settings_error=2;game3ds_recoverable("settings write",errno);return;}
-    int ok=fprintf(f,"SH3DS9\nmode=%u\nfps=%u\noverlay=%u\nstyle=%u\nbrightness=%u\ncard=%u\nhp=%u\nammo=%u\nauto_lcd=%u\nmap_invert=%u\nmap_enabled=%u\n",control_mode,fps_limit,game_overlay_mode,game_text_style,game_lower_brightness,game_card_number,game_hp_indicator,game_ammo_display,lower_auto,game_map_invert,game_map_enabled)>0;
+    int ok=fprintf(f,"SH3DS13\nmode=%u\nfps=%u\noverlay=%u\nstyle=%u\nbrightness=%u\ncard=%u\nhp=%u\nammo=%u\nauto_lcd=%u\nmap_invert=%u\nmap_enabled=%u\nsubtitles=%u\n",control_mode,fps_limit,game_overlay_mode,game_text_style,game_lower_brightness,game_card_number,game_hp_indicator,game_ammo_display,lower_auto,game_map_invert,game_map_enabled,game_subtitles)>0;
+    for(unsigned i=0;i<2 && ok;i++)
+        ok=fprintf(f,"text=%u,%u,%u\n",game_text[i].depth,game_text[i].outline,game_text[i].frame)>0;
+    if(ok)ok=fprintf(f,"reticle=%u\n",game_reticle)>0;
     if(fclose(f))ok=0;
     if(!ok) {settings_error=2;game3ds_recoverable("settings write",errno);return;}
     /* SD/FAT rename does not replace an existing destination. Keep the last
      * valid preference file until the complete new file has been closed. */
-    if(remove(backup) && errno!=ENOENT) {settings_error=2;game3ds_recoverable("settings backup",errno);return;}
-    if(rename(path,backup) && errno!=ENOENT) {settings_error=2;game3ds_recoverable("settings backup",errno);return;}
+    FILE *previous=fopen(path,"rb");
+    if(previous) {
+        fclose(previous);
+        FILE *old_backup=fopen(backup,"rb");
+        if(old_backup) {
+            fclose(old_backup);
+            if(remove(backup)) {settings_error=2;game3ds_recoverable("settings backup",errno);return;}
+        }
+        if(rename(path,backup)) {settings_error=2;game3ds_recoverable("settings backup",errno);return;}
+    }
     if(rename(temp,path)) {int e=errno;rename(backup,path);settings_error=2;game3ds_recoverable("settings rename",e);return;}
     settings_error=0;
 }
-void Game3ds_FpsLimit(unsigned fps) {if(fps==30 || fps==60)fps_limit=fps;}
+void game_text_commit(void) { settings_save(); }
+void Game3ds_FpsLimit(unsigned fps) {if(fps==30 || fps==60 || (!fps && game3ds_is_new))fps_limit=fps;}
+extern unsigned Game3ds_PalLanguage(void);
+extern int Game3ds_ChangePalLanguage(int delta);
+extern int Game3ds_IsPal(void);
+/* Stable IDs for both menus. The profile selection never changes the number
+ * of visible rows, even while a user edits the last page. */
+unsigned game3ds_option_list(unsigned items[19])
+{
+    unsigned n=0;
+    for(unsigned i=0;i<=10;i++)items[n++]=i;
+    if(game3ds_is_new) {
+        items[n++]=18;
+        items[n++]=11;
+        items[n++]=12;
+        items[n++]=15;
+        items[n++]=16;
+    }
+    items[n++]=13;
+    items[n++]=17;
+    if(Game3ds_IsPal())items[n++]=14;
+    return n;
+}
+void game3ds_native_option_format(unsigned item,char *value,unsigned size)
+{
+    const char *text="";
+    switch(item) {
+    case 0: if(!fps_limit){text="Unlocked";break;} snprintf(value,size,"%u_FPS",fps_limit);return;
+    case 1: text=(const char*[]){"Tank","Modern","Hybrid"}[control_mode];break;
+    case 2: text=(const char*[]){"Off","FPS","Frame_time","FPS_+_time"}[game_overlay_mode];break;
+    case 3: text=(const char*[]){"White","Black","White_outline","Black_70%"}[game_text_style];break;
+    case 4: snprintf(value,size,"%u%%",game_lower_brightness*10);return;
+    case 5: snprintf(value,size,"%u",game_card_number);return;
+    case 6: text=(const char*[]){"Off","LED","Square"}[game_hp_indicator];break;
+    case 7: text=(const char*[]){"Current","Current_+_reserve","Off"}[game_ammo_display];break;
+    case 8: text=game_map_enabled?"On":"Off";break;
+    case 9: text=lower_auto?"On":"Off";break;
+    case 10:text=game_map_invert?"On":"Off";break;
+    case 15: case 16:text=(camera_invert & (1u<<(item-15)))?"On":"Off";break;
+    case 18:text=(const char*[]){"Aim_only","Always","Off"}[game_reticle];break;
+    case 17:text=game_subtitles?"On":"Off";break;
+    case 11:text=(const char*[]){"Original","TPS","OTS","First_person"}[camera_mode];break;
+    case 12:snprintf(value,size,"%u%%",(const unsigned[]){75,125,200,300,450}[camera_sensitivity]);return;
+    case 14:text=(const char*[]){"English","Deutsch","Francais","Espanol","Italiano"}[Game3ds_PalLanguage()];break;
+    case 13:text=(const char*[]){"Classic","Always_run","Toggle_run","Analog_run"}[run_mode];break;
+    }
+    snprintf(value,size,"%s",text);
+}
+int game3ds_native_option_adjust(unsigned item,int delta)
+{
+    if(delta!=1 && delta!=-1)return 0;
+    switch(item) {
+    case 0: {
+        const unsigned caps[]={30,60,0};
+        unsigned i=fps_limit==30?0:fps_limit==60?1:2;
+        unsigned n=game3ds_is_new?3:2;
+        fps_limit=caps[(i+n+delta)%n];break;
+    }
+    case 2: game_overlay_mode=(game_overlay_mode+4+delta)%4;break;
+    case 3: game_text_style=(game_text_style+4+delta)%4;break;
+    case 4:
+        if(delta<0 && game_lower_brightness>1) --game_lower_brightness;
+        else if(delta>0 && game_lower_brightness<10) ++game_lower_brightness;
+        else return 0;
+        break;
+    case 5: {unsigned card=(game_card_number+7+delta)%8+1;int rc=Game3ds_CardChange(card);
+             if(rc<=0){game3ds_recoverable("card switch",-rc);return 0;}game_card_number=card;break;}
+    case 6: game_hp_indicator=(game_hp_indicator+3+delta)%3;hp_led_off();break;
+    case 7: game_ammo_display=(game_ammo_display+3+delta)%3;break;
+    case 8: game_map_enabled=!game_map_enabled;break;
+    case 9: lower_auto=!lower_auto;break;
+    case 10:game_map_invert=!game_map_invert;break;
+    case 18: game_reticle=(game_reticle+3+delta)%3;break;
+    case 17: game_subtitles=!game_subtitles;break;
+    case 11:
+        return game3ds_is_new && Game3ds_ProfileCommit((camera_mode+4+delta)%4);
+    case 14: return Game3ds_ChangePalLanguage(delta);
+    case 1: case 12: case 13: case 15: case 16: {
+        if(!game3ds_is_new && item!=1 && item!=13)return 0;
+        unsigned *setting=item==1?&control_mode:item==12?&camera_sensitivity:
+                          item==13?&run_mode:&camera_invert;
+        unsigned count=item==1?3:item==12?5:4,old=*setting;
+        if(item>=15)*setting^=1u<<(item-15);
+        else *setting=(*setting+count+delta)%count;
+        if(!Game3ds_ProfileCommit(camera_mode)){*setting=old;return 0;}
+        if(item==1)settings_save();
+        return 1;
+    }
+    default:return 0;
+    }
+    settings_save();return 1;
+}
 uint32_t game3ds_fps_limit(void) {return fps_limit;}
+int game3ds_old_30_active(void) {return !game3ds_is_new && room_config==10 && fps_limit==30;}
 uint32_t game3ds_take_title_request(void) {unsigned r=title_request;title_request=0;return r;}
+static unsigned spu_test_mode;
+static unsigned lite_xa;
+int game3ds_lite_xa(void)
+{
+    // One filter per XA stream. Never change resampler phase mid-sector.
+    return !game3ds_is_new || __atomic_load_n(&lite_xa,__ATOMIC_ACQUIRE);
+}
+static void ab_finish_run(void);
 static void pause_menu(void)
 {
     /* Block at the pad boundary: no engine, FS, callbacks or simulation ticks
@@ -649,13 +883,21 @@ static void pause_menu(void)
     lower_console();
     uint64_t start=svcGetSystemTick();
     game_audio_pause(1);
-    unsigned selected=0,previous=KEY_START,diagnostics=0;int card_error=0;
-    unsigned changed=0;
+    unsigned sound=game3ds_is_new?(spu_test_mode?2+spu_test_mode:mix_profile):spu_test_mode;
+    unsigned selected=0,previous=KEY_START,diagnostics=0;int rejected=0;
+    unsigned items[19],count=game3ds_option_list(items);
+    /* Keep SPU at row 13 for existing devices and test itineraries. */
+    unsigned rows=count+5;
+    static const char *const labels[]={"Gameplay","Controls","Counter","Text","Map bright",
+        "Memory Card","HP indicator","HUD","Map","Lower auto","Map invert","Camera",
+        "Cam sens","Run mode","Language","Invert X","Invert Y","Subtitles","Reticle"};
     consoleClear();
     gfxFlushBuffers();gfxScreenSwapBuffers(GFX_BOTTOM,false);
     for(;;) {
         if(!aptMainLoop())game3ds_halt(0,"APT exit",0);
-        hidScanInput();unsigned held=hidKeysHeld(),down=held&~previous;previous=held;
+        hidScanInput();unsigned held=hidKeysHeld();
+        if(stage7_input_enabled)held|=game_stage7_input_pad(player_x,player_z,player_yaw,game_state,player_state);
+        unsigned down=held&~previous;previous=held;
         if(diagnostics) {
             if(down&(KEY_B|KEY_A|KEY_START)) {diagnostics=0;consoleClear();}
             else {
@@ -668,65 +910,72 @@ static void pause_menu(void)
             }
             continue;
         }
-        if(down&KEY_DUP)selected=(selected+14)%15;
-        if(down&KEY_DDOWN)selected=(selected+1)%15;
-        if((down&(KEY_DLEFT|KEY_DRIGHT)) || ((down&KEY_B) && selected>=2 && selected<=12)) {
-            int delta=(down&KEY_DLEFT)?-1:1;
-            switch(selected) {
-            case 2: fps_limit=fps_limit==30?60:30;changed=1;break;
-            case 3: control_mode=(control_mode+3+delta)%3;changed=1;break;
-            case 4: game_overlay_mode=(game_overlay_mode+4+delta)%4;changed=1;break;
-            case 5: game_text_style=(game_text_style+4+delta)%4;changed=1;break;
-            case 6: if(delta<0 && game_lower_brightness>1) {--game_lower_brightness;changed=1;} else if(delta>0 && game_lower_brightness<10) {++game_lower_brightness;changed=1;} break;
-            case 7: {unsigned card=(game_card_number+7+delta)%8+1;
-                int rc=Game3ds_CardChange(card);
-                if(rc>0){game_card_number=card;changed=1;card_error=0;}
-                else {card_error=-rc;game3ds_recoverable("card switch",card_error);}
-                break;}
-            case 8: game_hp_indicator=(game_hp_indicator+3+delta)%3;hp_led_off();changed=1;break;
-            case 9: game_ammo_display=(game_ammo_display+3+delta)%3;changed=1;break;
-            case 10: game_map_enabled=!game_map_enabled;changed=1;break;
-            case 11: lower_auto=!lower_auto;changed=1;break;
-            case 12: game_map_invert=!game_map_invert;changed=1;break;
-            }
-        }
+        if(down&KEY_DUP)selected=(selected+rows-1)%rows;
+        if(down&KEY_DDOWN)selected=(selected+1)%rows;
         if(down&(KEY_START|KEY_A))break;
+        if(down)rejected=0;
+        if((down&(KEY_DLEFT|KEY_DRIGHT|KEY_B)) && selected>=2 && selected<rows-2) {
+            int delta=(down&KEY_DLEFT)?-1:1;
+            if(selected==13) {
+                unsigned n=game3ds_is_new?5:3;
+                sound=(sound+n+delta)%n;
+            } else rejected=!game3ds_native_option_adjust(items[selected-(selected>13?3:2)],delta);
+        }
         if(down&KEY_B) {
             if(selected==0)break;
             if(selected==1){title_request=1;break;}
-            if(selected==13) {settings_save();game3ds_halt(0,"Pause: application exit",0);}
-            if(selected==14) {diagnostics=1;consoleClear();continue;}
+            if(selected==rows-2){settings_save();game3ds_halt(0,"Pause: application exit",0);}
+            if(selected==rows-1){diagnostics=1;consoleClear();continue;}
         }
-        /* Clear each menu row before repainting after input, including the
-         * remainder of any value that was longer than its replacement. */
-        if(down)for(unsigned row=5;row<=21;row++)printf("\x1b[%u;1H%-39s",row,"");
-        printf("\x1b[H\n        SILENT HILL - PAUSED\n\n\n"
-            "  %c Resume\n  %c Exit to Title\n  %c Gameplay: %u FPS\n  %c Controls: %s\n"
-            "  %c Counter: %s\n  %c Text: %s\n  %c Map bright: %u%% SEL+UD\n  %c Memory Card: %u\n  %c HP indicator: %s\n  %c HUD: %s\n  %c Map: %s SEL+L\n  %c Lower auto: %s\n  %c Map invert: %s SEL+R\n  %c Quit application\n  %c Diagnostics\n\n"
-            "  D-pad: select / change\n  B: confirm   A / START: resume\n%s",
-            selected==0?'>':' ',selected==1?'>':' ',selected==2?'>':' ',fps_limit,
-            selected==3?'>':' ',control_mode==0?"Tank":control_mode==1?"Modern":"Hybrid",
-            selected==4?'>':' ',(const char*[]){"Off","FPS","Frame time","FPS + Frame time"}[game_overlay_mode],
-            selected==5?'>':' ',(const char*[]){"White","Black","White + outline","Black 70%"}[game_text_style],
-            selected==6?'>':' ',game_lower_brightness*10,
-            selected==7?'>':' ',game_card_number,selected==8?'>':' ',(const char*[]){"OFF","LED","SQUARE"}[game_hp_indicator],
-            selected==9?'>':' ',(const char*[]){"CURRENT","CURRENT + RESERVE","OFF"}[game_ammo_display],
-            selected==10?'>':' ',game_map_enabled?"ON":"OFF",selected==11?'>':' ',lower_auto?"ON":"OFF",selected==12?'>':' ',game_map_invert?"ON":"OFF",selected==13?'>':' ',selected==14?'>':' ',settings_error?"  Settings could not be saved/read\n":"");
-        if(card_error)printf("  Card switch error %d\n",card_error);
+        printf("\x1b[H        SILENT HILL - PAUSED\n\n");
+        for(unsigned row=0;row<rows;row++) {
+            char line[48],value[32];
+            const char *title=row==0?"Resume":row==1?"Exit to Title":
+                row==rows-2?"Quit application":row==rows-1?"Diagnostics":NULL;
+            if(title)snprintf(line,sizeof(line),"%s",title);
+            else if(row==13)snprintf(line,sizeof(line),"SPU: %s",game3ds_is_new?
+                (const char*[]){"Full","Exact fast","Lite","OFF (XA ON)","OFF + XA OFF"}[sound]:
+                (const char*[]){"ON","OFF (XA ON)","OFF + XA OFF"}[sound]);
+            else {
+                unsigned id=items[row-(row>13?3:2)];
+                game3ds_native_option_format(id,value,sizeof(value));
+                for(char *p=value;*p;p++)if(*p=='_')*p=' ';
+                const char *key=game3ds_is_new?"SEL":"START";
+                snprintf(line,sizeof(line),"%s: %s%s%s",labels[id],value,
+                         id==4||id==8||id==10?"  ":"",id==4||id==8||id==10?key:"");
+                if(id==4 || id==8 || id==10)strncat(line,id==4?"+UD":id==8?"+Left":"+Right",sizeof(line)-strlen(line)-1);
+            }
+            printf(" %c %-35.35s\n",selected==row?'>':' ',line);
+        }
+        printf("  D-pad: select / change\n  B: confirm   A / START: resume\n  %-35s",
+               rejected?"Change failed":settings_error?"Settings could not be saved/read":"");
         gfxFlushBuffers();gspWaitForVBlank();
     }
-    if(changed)settings_save();
     /* Swallow the closing key; it must not activate a title/menu action. */
     do {hidScanInput();gspWaitForVBlank();}while(aptMainLoop() && (hidKeysHeld()&(KEY_START|KEY_A|KEY_B)));
     clock_origin+=svcGetSystemTick()-start;
     game_prof_end(GP_PAUSE,start);
+    if(game3ds_is_new) {
+        if(sound<3) {
+            mix_profile=sound;
+            __atomic_store_n(&lite_xa,mix_profile==2,__ATOMIC_RELEASE);
+            old_spu_mixer(room_mixer(room_flags));
+            sound=0;
+        } else sound-=2;
+    }
+    if(sound!=spu_test_mode) {
+        if(!game3ds_is_new)ab_finish_run();
+        spu_test_mode=sound;
+        game_audio_test_mode(sound);
+        memset(&recent,0,sizeof(recent));
+    }
     game_audio_pause(0);
     previous_submit=0;wait_ticks=primitive_ticks=0;
     memset(&window,0,sizeof(window));
     lower_start_active=0;
     if(resume_lower) {
         gfxSetDoubleBuffering(GFX_BOTTOM,true);
-        gfxScreenSwapBuffers(GFX_BOTTOM,false);lower_owns=1;
+        gfxScreenSwapBuffers(GFX_BOTTOM,false);lower_owns=1;lower_force=1;
     } else consoleClear();
 }
 void game3ds_primitive_ticks(uint64_t ticks) { primitive_ticks+=ticks; }
@@ -870,7 +1119,7 @@ static void report(void)
 #if defined(SH_STAGE11A_LIFETIME)
     static bool lifetime_title_written;
     bool lifetime_terminal=!strcmp(checkpoint,"FAIL") || !strcmp(checkpoint,"EXIT");
-    if(!lifetime_terminal && (game_state==11 || game_state==12 || (game_state==7 && lifetime_title_written)))return;
+    if(!lifetime_terminal && !diagnostic_input && (game_state==11 || game_state==12 || (game_state==7 && lifetime_title_written)))return;
     if(game_state==7 && !strcmp(checkpoint,"TITLE_FRAME_SUBMITTED"))lifetime_title_written=true;
 #endif
 #if defined(SH_STAGE11A)
@@ -880,7 +1129,7 @@ static void report(void)
     memory_sample();
     uint64_t now=svcGetSystemTick();
     bool terminal=!strcmp(checkpoint,"FAIL") || !strcmp(checkpoint,"EXIT");
-    if(!terminal && (game_state==11 || game_state==12) && map_frames>1) {
+    if(!terminal && (game_state==11 || game_state==12) && map_frames>1 && map_frames!=60) {
         /* R3 diagnostic candidate: sparse audio telemetry is on by default,
          * including a clean exit snapshot; no hardware marker is required. */
         unsigned seconds=diagnostic_observe_fast?1:15;
@@ -954,12 +1203,17 @@ static void report(void)
     if (fwrite(snapshot, 1, (size_t)size, out) != (size_t)size) report_error = 3;
     game_prof_report(out);
     game_io_report(out);
+    fprintf(out,"model_rc=%08x new=%d geo=%d light=%d trace=%d heap_budget=%u\n",
+        (unsigned)model_result,game3ds_is_new,old_geometry,old_light,old_recording,(unsigned)__ctru_heap_size);
     game_audio_report(out);
+    game_audio_share_report(out);
     game_cpu_audit_report(out);
 #if defined(SH_CPU_AUDIT_RECORDER)
     cpu_recorder_reference(out);
 #endif
     fprintf(out,"fps_scope=LOGICAL_LCD_PRESENTATIONS\nmap_frames_scope=LEGACY_NATIVE_SUBMISSIONS\n");
+    fprintf(out,"camera_mode=%u\ncamera_sensitivity=%u\ncamera_invert=%u\nrun_mode=%u\n",
+            camera_mode,camera_sensitivity,camera_invert,run_mode);
     fprintf(out,"control_mode=%u\nnative_settings_error=%u\nfade_presentation_count=%lu\n",
         control_mode,settings_error,(unsigned long)fade_count);
     unsigned fade_start=fade_count>192?fade_count-192:0;
@@ -968,6 +1222,7 @@ static void report(void)
         for(unsigned j=0;j<10;j++)fprintf(out,j?",%lu":"%lu",(unsigned long)fade_frames[i%192][j]);
         fputc('\n',out);
     }
+    fprintf(out,"spu_test_mode=%u\n",spu_test_mode);
     fprintf(out,"stage8_fps_limit=%u\nrecent_work_ms=%.3f\nstage8_combat_trace_rows=%u\n",
         fps_limit,recent_ms(recent.total>recent.wait?recent.total-recent.wait:0),combat_rows);
     fprintf(out,"stage8_status_opens=%u\nstage8_status_open_ms=%.3f\nstage8_status_open_work_ms=%.3f\n",
@@ -978,9 +1233,10 @@ static void report(void)
         used_items,(unsigned long)inv_count,(unsigned long)inv_equipped,(unsigned long)inv_selected,(unsigned long)inv_pickups);
     for(unsigned i=0;i<40;i++)if((inv_slots[i]&255)!=255 && (inv_slots[i]&255)!=0)fprintf(out,"inventory_slot_%u=%lu,%lu\n",i,(unsigned long)(inv_slots[i]&255),(unsigned long)(inv_slots[i]>>8));
     uint32_t display_width,display_height;game3ds_gpu_extent(&display_width,&display_height);
-    fprintf(out,"stage7_display=%lu\nstage7_viewport=%lu,%lu\nmemcard_path=sdmc:/3ds/silenthill/memcard.mcr\nmemcard_format=PS1_RAW_128K\nmemcard_ready=%d\nmemcard_heap_bytes=%u\nmemcard_transaction_extra_peak=131072\nmemcard_linear_bytes=0\nbottom_color_vram_bytes=%u\n",
+    char card_name[64]; game_card_path(card_name);
+    fprintf(out,"stage7_display=%lu\nstage7_viewport=%lu,%lu\nmemcard_path=%s\nmemcard_format=PS1_RAW_128K\nmemcard_ready=%d\nmemcard_heap_bytes=%u\nmemcard_transaction_extra_peak=131072\nmemcard_linear_bytes=0\nbottom_color_vram_bytes=%u\n",
         (unsigned long)game3ds_gpu_display(),(unsigned long)display_width,(unsigned long)display_height,
-        game_card_ready(),game_card_heap_bytes(),render3ds_stats()->target_bytes>384000?307200:0);
+        card_name,game_card_ready(),game_card_heap_bytes(),render3ds_stats()->target_bytes>384000?307200:0);
     stage4_fs_game_report(out);
     fprintf(out,"gpu_oversize_triangles=%lu\n",(unsigned long)game3ds_gpu_oversize_triangles);
     fprintf(out,"gpu_culled_triangles=%lu\nfeedback_snapshot_heap_bytes=%u\nfeedback_texture_linear_bytes=%u\n",
@@ -1122,16 +1378,60 @@ void game3ds_halt(uint32_t code, const char *operation, uint32_t detail)
         checkpoint,(unsigned long)code,operation?operation:"NONE",(unsigned long)detail,
         (unsigned long)game_state,(unsigned long)game_step,(unsigned long)current_map,(unsigned long)current_room);
     gfxFlushBuffers();gfxScreenSwapBuffers(GFX_BOTTOM,false);
-    draw_count = 0;
-    render3ds_end_frame();
+    draw_count = room_index_count = 0;
+    room_render_legacy();render3ds_end_frame();
     report();
     longjmp(exit_game, 1);
+}
+static void ab_start(unsigned trial);
+static int route_running(void);
+static bool ab_exit_requested;
+static unsigned map_shortcuts(unsigned held)
+{
+    // Do not leak a consumed direction if the modifier is released first.
+    static unsigned previous,pending,consumed,directions;
+    const unsigned both=KEY_START|KEY_SELECT;
+    const unsigned raw=held&both;
+    unsigned pressed=raw&~previous;
+    previous=raw;
+    if(raw==both) {
+        pending=consumed=directions=0;
+        return held; // Physical exit chord takes priority over pause and map.
+    }
+    const unsigned modifier=game3ds_is_new?KEY_SELECT:KEY_START;
+    directions&=held;
+    if(pending && raw!=pending) {
+        // Only a clean release may synthesize a press. Switching buttons
+        // without overlap must never synthesize START+SELECT.
+        if(!raw && !consumed && (pending==KEY_START?Game3ds_CanOpenPause():Game3ds_CanPause()))
+            held|=pending;
+        pending=consumed=0;
+    }
+    if((pressed==KEY_SELECT && Game3ds_CanPause()) ||
+       (pressed==KEY_START && !game3ds_is_new && Game3ds_CanOpenPause()))
+        pending=pressed;
+    unsigned chord=0;
+    if(pending) {
+        held&=~pending;
+        if(!(pending==KEY_START?Game3ds_CanOpenPause():Game3ds_CanPause()))consumed=1;
+        else if(pending==modifier)chord=held&(KEY_DUP|KEY_DDOWN|KEY_DRIGHT|KEY_DLEFT);
+    }
+    if(chord) {
+        consumed=1;
+        unsigned chord_down=chord&~directions;
+        directions|=chord;
+        unsigned before=game_lower_brightness,invert_before=game_map_invert,map_before=game_map_enabled;
+        if(chord_down==KEY_DUP && game_lower_brightness<10)++game_lower_brightness;
+        else if(chord_down==KEY_DDOWN && game_lower_brightness>1)--game_lower_brightness;
+        else if(chord_down==KEY_DRIGHT)game_map_invert=!game_map_invert;
+        else if(chord_down==KEY_DLEFT)game_map_enabled=!game_map_enabled;
+        if(before!=game_lower_brightness || invert_before!=game_map_invert || map_before!=game_map_enabled)settings_save();
+    }
+    return held&~directions;
 }
 uint32_t game3ds_read_pad(void)
 {
     static unsigned start_held;
-    static unsigned brightness_chord;
-    static unsigned select_pending,select_consumed;
     game_prof_frame();
 #if !defined(SH_PLAYTEST)
     game_cpu_audit_poll();
@@ -1139,6 +1439,22 @@ uint32_t game3ds_read_pad(void)
     if (!aptMainLoop()) game3ds_halt(0, "APT exit", 0);
     hidScanInput();
     uint32_t held = hidKeysHeld();
+    held|=game_stage7_input_pad(player_x,player_z,player_yaw,game_state,player_state);
+    static bool ab_chord;
+    bool chord_now=room_benchmark && (held&(KEY_L|KEY_R))==(KEY_L|KEY_R);
+    if(route_running() && chord_now && !ab_chord && game_state==11) {
+        ab_finish_run();
+        previous_submit=0;
+        if(!game3ds_is_new && !spu_test_mode && room_active && (held&KEY_X))ab_start(5);
+    } else if(!game3ds_is_new && !spu_test_mode && chord_now && !ab_chord && game_state==11) {
+        if(room_active) {room_done=1;ab_start((held&KEY_X)?4:5);}
+        else ab_start(held&KEY_X?1:held&KEY_Y?2:held&KEY_A?3:0);
+    }
+    static bool ab_consume;
+    if(chord_now && !ab_chord && game_state==11)ab_consume=true;
+    ab_chord=chord_now;
+    if(!(held&(KEY_L|KEY_R)))ab_consume=false;
+    if(ab_consume)held&=~(KEY_L|KEY_R|KEY_X|KEY_Y|KEY_A);
 #if defined(SH_CPU_AUDIT_RECORDER) && !defined(SH_PLAYTEST)
     CpuRecordContext c=cpu_record_context();
 #if defined(SH_STAGE11A_LIFETIME)
@@ -1147,33 +1463,8 @@ uint32_t game3ds_read_pad(void)
     held=cpu_recorder_input(held,&c);
     cpu_record_indicator();
 #endif
-    held|=game_stage7_input_pad(player_x,player_z,player_yaw,game_state,player_state);
     if(stage7_stop_route)diagnostic_stage6=false;
-    unsigned raw_select=held&KEY_SELECT;
-    unsigned chord=raw_select && !(held&KEY_START) && Game3ds_CanPause()
-        ? held&(KEY_DUP|KEY_DDOWN|KEY_DRIGHT|KEY_DLEFT) : 0;
-    unsigned chord_down=chord&~brightness_chord;
-    brightness_chord=chord;
-    if(chord) {
-        select_consumed=1;
-        unsigned before=game_lower_brightness,invert_before=game_map_invert,map_before=game_map_enabled;
-        if(chord_down==KEY_DUP && game_lower_brightness<10)++game_lower_brightness;
-        else if(chord_down==KEY_DDOWN && game_lower_brightness>1)--game_lower_brightness;
-        else if(chord_down==KEY_DRIGHT)game_map_invert=!game_map_invert;
-        else if(chord_down==KEY_DLEFT)game_map_enabled=!game_map_enabled;
-        if(before!=game_lower_brightness || invert_before!=game_map_invert || map_before!=game_map_enabled)settings_save();
-        held&=~(KEY_DUP|KEY_DDOWN|KEY_DRIGHT|KEY_DLEFT);
-    }
-    /* Defer a plain SELECT until release so SELECT followed by a direction
-     * cannot open the original map before the brightness chord is recognized. */
-    if(raw_select && !(held&KEY_START) && Game3ds_CanPause()) {
-        select_pending=1;held&=~KEY_SELECT;
-    } else if(!raw_select && select_pending) {
-        if(!select_consumed && Game3ds_CanPause())held|=KEY_SELECT;
-        select_pending=select_consumed=0;
-    } else if(raw_select && (held&KEY_START)) {
-        select_pending=select_consumed=0;
-    }
+    held=map_shortcuts(held);
     unsigned start_down=(held&KEY_START) && !start_held;
     start_held=(held&KEY_START)!=0;
     if(start_down && !(held&KEY_SELECT) && Game3ds_CanOpenPause()) {
@@ -1183,8 +1474,10 @@ uint32_t game3ds_read_pad(void)
     } else if(start_down) {
         start_passthrough++;start_event(3);
     }
-    if ((held & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT))
+    if ((held & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT)) {
+        ab_exit_requested=true;
         game3ds_halt(0, "START+SELECT exit", 0);
+    }
     input_polls++;
     input_title_age = game_state == 7 ? input_title_age + 1 : 0;
     if (diagnostic_input && (input_title_age == 90 || input_title_age == 150)) held |= KEY_B;
@@ -1211,18 +1504,92 @@ uint32_t game3ds_read_pad(void)
 void game3ds_read_analog(int *cx,int *cy,int *rx,int *ry)
 {
     circlePosition circle={0},look={0};
-    hidCircleRead(&circle);hidCstickRead(&look);
+    hidCircleRead(&circle);
+    if(game3ds_is_new) {
+        hidCstickRead(&look);
+        /* Opt-in live pad fixtures may hold the C-stick directions too. */
+        if(stage7_input_enabled && stage7_pad_row<stage7_pad_count) {
+            unsigned k=stage7_pad_rows[stage7_pad_row].keys;
+            if(k&(KEY_CSTICK_LEFT|KEY_CSTICK_RIGHT))look.dx=k&KEY_CSTICK_LEFT?-90:90;
+            if(k&(KEY_CSTICK_UP|KEY_CSTICK_DOWN))look.dy=k&KEY_CSTICK_DOWN?-90:90;
+        }
+        if(camera_invert&1)look.dx=-look.dx;
+        if(camera_invert&2)look.dy=-look.dy;
+    }
     *cx=circle.dx;*cy=circle.dy;*rx=look.dx;*ry=look.dy;
 }
 uint32_t game3ds_wait_vblank(void)
 {
     uint64_t wait_start=svcGetSystemTick();
     gspWaitForVBlank(); wait_ticks+=svcGetSystemTick()-wait_start; frames++;
-    if(game_prof_enabled)game_prof_add(GP_VBLANK,svcGetSystemTick()-wait_start);
+    if(game_prof_enabled)ab_interval(GP_VBLANK,wait_start);
     return 0;
+}
+// The recorder is opt-in. Sample at LCD boundaries, never do SD I/O there.
+typedef struct {
+    unsigned ticks, sim, raw, wait, texture, commands, lower, primitives, draws,
+             linear, heap, state, file, reads, cmdpermille, vertices, lights;
+} OldFrame;
+enum { OLD_RING=4096 };
+static OldFrame *old_rows, old_frame;
+static unsigned old_count;
+unsigned old_vertices, old_lights;
+#include "old_ab.inc"
+static int route_running(void){return ab && ab_trial==AB_ROUTE;}
+static void old_sample(uint64_t end)
+{
+    static uint64_t sim, raw;
+    if(previous_submit) {
+        if(ab ? !(ab_n%ab_window) : !(old_count%60)) memory_sample();
+        old_frame.ticks=end-previous_submit;
+        old_frame.sim=simulation_q12-sim;
+        old_frame.raw=raw_simulation_q12-raw;
+        old_frame.wait=wait_ticks;
+        old_frame.linear=linear_free;
+        old_frame.heap=heap_used;
+        old_frame.state=game_state;
+        old_frame.file=fs_result.file_id;
+        old_frame.reads=fs_result.reads;
+        old_frame.vertices=old_vertices;
+        old_frame.lights=old_lights;
+        if(old_rows)old_rows[old_count++%OLD_RING]=old_frame;
+        if(ab)ab_collect(&old_frame);
+    }
+    old_vertices=old_lights=0;
+    sim=simulation_q12; raw=raw_simulation_q12;
+    old_frame=(OldFrame){0};
+}
+static void old_save(void)
+{
+    if(!old_rows)return;
+    FILE *f=fopen("sdmc:/3ds/silenthill/old_frames.csv","wb");
+    if(f) {
+        fprintf(f,"# %s new=%d apt=%08x geometry=%d light=%d hz=%u heap_budget=%u\n",
+            SH_BUILD_ID,game3ds_is_new,(unsigned)model_result,old_geometry,old_light,
+            (unsigned)SYSCLOCK_ARM11,(unsigned)__ctru_heap_size);
+        fputs("frame,ticks,sim,raw,wait,texture,commands,lower,primitives,draws,linear,heap,state,file,reads,cmdpermille,vertices,lights\n",f);
+        for(unsigned i=old_count>OLD_RING?old_count-OLD_RING:0;i<old_count;i++) {
+            OldFrame r=old_rows[i%OLD_RING];
+            fprintf(f,"%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
+                i,r.ticks,r.sim,r.raw,r.wait,r.texture,r.commands,r.lower,r.primitives,
+                r.draws,r.linear,r.heap,r.state,r.file,r.reads,r.cmdpermille,r.vertices,r.lights);
+        }
+        if(fclose(f)) report_error=5;
+    } else report_error=5;
+    free(old_rows); old_rows=NULL;
 }
 static void perf_present(uint64_t end)
 {
+    if(old_rows || ab)old_sample(end);
+    // Only record local benchmark traces when room_bench.txt opts in.
+    if(room_benchmark && room_config==10 && !ab && ab_status!=2 &&
+       game_state==11 && ((player_state==0 && !control_disabled) || player_state==10)) {
+        ab_start(AB_ROUTE);
+    }
+    if(!game3ds_is_new && !spu_test_mode && room_active && room_config==8 && !room_done && !ab && game_state==11) {
+        if(control_disabled || pad_held || game3ds_gpu_display()!=0)room_idle=0;
+        else if(++room_idle>=60) {room_done=1;ab_start(5);}
+    }
 #if defined(SH_PLAYTEST)
     if ((game_state==11 || game_state==12) && previous_submit && map_frames>60) {
         window.count++;window.total+=end-previous_submit;
@@ -1276,13 +1643,26 @@ void game3ds_gpu_end_draw(void)
         else if(game_overlay_mode==3)snprintf(counter,sizeof(counter),"%.1f FPS %.1f MS",fps,ms);
         else counter[0]=0;
     }
-    if(game_state==11 && game3ds_gpu_display()==0) integration_overlap_dispatch(0);
+    if(game_state==11 && game3ds_gpu_display()==0) {
+        // Merging the flare copy moves the world submit out of DrawOTag.
+        // Keep the worker eligible through texture preparation and emission.
+        if(old_room_feedback)game_audio_draw_window(1);
+        integration_overlap_dispatch(0);
+        if(old_room_feedback)game_audio_draw_window(0);
+    }
+    else if(game_state==14 && !game3ds_is_new && (room_flags&4)) {
+        game_audio_draw_window(1);
+        game3ds_gpu_sync();
+        game_audio_draw_window(0);
+    }
     else game3ds_gpu_sync();
     if(native_dirty) {
 #if !defined(SH_PLAYTEST)
         uint64_t begin=svcGetSystemTick();
 #endif
+        uint64_t ab_present=game_prof_begin();
         if(!render3ds_present_psx())game3ds_halt(434,"PICA final presentation",0);
+        game_prof_end(GP_PRESENT,ab_present);
 #if !defined(SH_PLAYTEST)
         frame_work.submit+=svcGetSystemTick()-begin;
 #endif
@@ -1294,19 +1674,34 @@ void game3ds_gpu_end_draw(void)
     if(presents>1)duplicate_presents+=presents-1;
     /* One FPS sample per completed LCD frame, regardless of readback parts. */
     if(presents)perf_present(svcGetSystemTick());
+    uint64_t lower_start=(old_rows || ab)?svcGetSystemTick():0;
     unsigned lower_owner_now=Game3ds_LowerOwner(game3ds_gpu_display(),lower_start_active);
     if(lower_owner_now==LOWER_GAME_DRAW) {
-        if(!lower_owns) {render3ds_console_bottom();gfxSetDoubleBuffering(GFX_BOTTOM,true);lower_owns=1;}
+        if(!lower_owns) {render3ds_console_bottom();gfxSetDoubleBuffering(GFX_BOTTOM,true);lower_owns=1;lower_force=1;}
         u16 w,h;uint16_t *fb=(uint16_t*)gfxGetFramebuffer(GFX_BOTTOM,GFX_LEFT,&w,&h);
-        int drawn=Game3ds_LowerDraw(fb);
-        if(drawn)Game3ds_LowerCounter(fb,counter);
-        if(drawn) {gfxFlushBuffers();gfxScreenSwapBuffers(GFX_BOTTOM,false);}
+        char label[32];const char *overlay=counter;
+        if((ab && !route_running()) || ab_notice || (!spu_test_mode && room_active && room_config==8 && !room_done)) {
+            overlay=label;
+            if(ab && !route_running())snprintf(label,sizeof(label),"%c %u/288",ab_trial?"ABCDEFGH"[ab_mode]:(old_geometry?'B':'A'),ab_n/12*12);
+            else if(ab_notice) {
+                if(ab_status==1 && ab_trial==5)snprintf(label,sizeof(label),"SAVED %c","ABCD"[room_audio_choice]);
+                else snprintf(label,sizeof(label),"%s",ab_status==1?"SAVED":"ERROR");
+                --ab_notice;
+            } else snprintf(label,sizeof(label),"TEST %u",60-room_idle);
+        }
+        if(Game3ds_LowerChanged(fb,overlay,lower_force)) {
+            lower_force=0;Game3ds_LowerCounter(fb,overlay);
+            GSPGPU_FlushDataCache(fb,w*h*sizeof(*fb));
+            gfxScreenSwapBuffers(GFX_BOTTOM,false);
+        }
     } else if(lower_owner_now==LOWER_SPECIAL) {
         if(lower_owns && game3ds_gpu_display()!=1) {
             lower_console();consoleClear();gfxFlushBuffers();
         }
         lower_owns=0;
     }
+    if(old_rows || ab)old_frame.lower+=svcGetSystemTick()-lower_start;
+    if(ab)ab_interval(GP_COUNT,lower_start);
     static uint32_t last_feedback_generation;
     uint32_t fade=Game3ds_FadeState();
     if(presents && (feedback_generation!=last_feedback_generation || (fade&65535))) {
@@ -1319,12 +1714,13 @@ void game3ds_gpu_end_draw(void)
 }
 static void integration_overlap_dispatch(int wait)
 {
-    if(game3ds_gpu_display()==2) {draw_count=primitive_count=staged_vertices=0;native_dirty=false;return;}
+    if(game3ds_gpu_display()==2) {room_index_count=draw_count=primitive_count=staged_vertices=0;native_dirty=false;return;}
     if (draw_count) {
         if(trace_pending && map_frames>700 && player_state==0) { trace_pending=false; trace_primitives(); }
 #if !defined(SH_PLAYTEST)
         uint64_t begin=svcGetSystemTick();
 #endif
+        uint64_t stamp=(old_rows || ab)?svcGetSystemTick():0;
         uint64_t pin_start=game_prof_begin();
         game_texture_begin(&cache);
         /* Submission-local keys only. VRAM writes and feedback-color changes
@@ -1351,6 +1747,8 @@ static void integration_overlap_dispatch(int wait)
         uint64_t texture_end=svcGetSystemTick();
         game_prof_count(GC_CACHE_PROBES,(uint32_t)(cache.comparisons-prior_comparisons));
 #endif
+        if(old_rows || ab)old_frame.texture+=svcGetSystemTick()-stamp;
+        if(ab)ab_interval(GP_COUNT,stamp);
         uint64_t submit_start=game_prof_begin();
         game_prof_count(GC_PRIMITIVES,primitive_count);game_prof_count(GC_BATCHES,draw_count);
         uint32_t viewport_width,viewport_height;game3ds_gpu_extent(&viewport_width,&viewport_height);
@@ -1361,13 +1759,83 @@ static void integration_overlap_dispatch(int wait)
         render3ds_continue_psx_frame(token==last_submit_token && display==last_submit_display);
         if (!render3ds_begin_psx_frame(viewport_width,viewport_height)) game3ds_halt(434, "PICA native FrameBegin", (viewport_width<<16)|viewport_height);
         render3ds_set_scissor(0,0,viewport_width,viewport_height);
+        if(old_rows || ab)stamp=svcGetSystemTick();
         uint64_t commands=game_prof_begin();
-        for (unsigned i=0; i<draw_count; i++) {
-            render3ds_set_scissor(draws[i].clip[0],draws[i].clip[1],draws[i].clip[2],draws[i].clip[3]);
-            render3ds_set_psx_mask(draws[i].mask);
-            if (!render3ds_draw_psx_ordered(staging_vertices+draws[i].first,draws[i].count,
-                primitive_sizes+draws[i].first_primitive,draws[i].primitives,draws[i].texture,draws[i].blend))
-                game3ds_halt(435, "PICA vertex budget/draw", i);
+        unsigned rank_items=room_inventory && display==1 && !vram_target_active &&
+                            room_depth && primitive_count>=4;
+        unsigned partition=(room_index_count || rank_items) && room_depth;
+        unsigned total=partition?room_partition():draw_count;
+        if(room_index_count)room_flatten();
+        // Both views consume exactly the same ordered lists, pinned
+        // textures and vertex spans. Only projection and scissor differ.
+        unsigned eyes=render3ds_eye_count();
+        for(unsigned eye=0;eye<eyes;eye++) {
+            if(eye && !render3ds_right_eye())game3ds_halt(434,"PICA right eye",0);
+            unsigned fog_end=0,replaying=0;
+            for (unsigned pos=0; pos<total; pos++) {
+                unsigned entry=partition?room_order[pos]:pos;
+                unsigned i=entry&ROOM_INDEX;
+                unsigned replay=partition && draws[i].texture_source==ROOM_REPLAY;
+                if(replaying!=replay) {
+                    room_render_legacy();
+                    room_render_replay(replay);
+                    replaying=replay;
+                }
+                render3ds_set_scissor(draws[i].clip[0],draws[i].clip[1],draws[i].clip[2],draws[i].clip[3]);
+                render3ds_set_psx_mask(draws[i].mask);
+                if(draws[i].textured==2) {
+                    // Consecutive opaque fog underlays can share one indexed
+                    // draw across textures. Preserve every mask and clip barrier.
+                    unsigned span=0;
+                    if(draws[i].blend && !(draws[i].blend&ROOM_OVERLAY) && !(draws[i].mask&2) && pos>=fog_end) {
+                        for(fog_end=pos;fog_end<total;fog_end++) {
+                            const struct GameDraw *next=&draws[partition?(room_order[fog_end]&ROOM_INDEX):fog_end];
+                            if(next->textured!=2 || !next->blend || (next->blend&ROOM_OVERLAY) || next->mask!=draws[i].mask ||
+                               memcmp(next->clip,draws[i].clip,sizeof(next->clip)))break;
+                            span+=next->count;
+                        }
+                    }
+                    unsigned blend=draws[i].blend;
+                    if(entry&ROOM_BASE_PASS)blend=0;
+                    if(entry&ROOM_MASK_PASS)blend|=ROOM_FOG_ONLY;
+                    if(!room_render_draw(draws[i].first,draws[i].count,draws[i].texture,blend,span))
+                        game3ds_halt(464,"room indexed draw",i);
+                    continue;
+                }
+                room_render_legacy();
+                if(partition && (draws[i].texture_source==~0u || (replay && room_next[i]!=DRAW_LIMIT))) {
+                    static uint16_t replay_sizes[DRAW_LIMIT];
+                    unsigned count=0,prims=0;
+                    for(unsigned j=i;j<DRAW_LIMIT;j=room_next[j]) {
+                        Render3dsVertex *out=room_screen_span(count+draws[j].count);
+                        if(!out)game3ds_halt(435,"ranked stream",j);
+                        if(!eye)memcpy(out+count,staging_vertices+draws[j].first,draws[j].count*sizeof(*out));
+                        if(replay) {
+                            memcpy(replay_sizes+prims,primitive_sizes+draws[j].first_primitive,
+                                   draws[j].primitives*sizeof(*replay_sizes));
+                            prims+=draws[j].primitives;
+                        }
+                        count+=draws[j].count;
+                    }
+                    int ok=replay?render3ds_draw_psx_ordered(room_screen_span(count),count,replay_sizes,
+                                                            prims,draws[i].texture,draws[i].blend):
+                                  room_render_screen(count,draws[i].texture,draws[i].blend);
+                    if(!ok)
+                        game3ds_halt(435,"ranked vertex budget",i);
+                    continue;
+                }
+                if (!render3ds_draw_psx_ordered(staging_vertices+draws[i].first,draws[i].count,
+                    primitive_sizes+draws[i].first_primitive,draws[i].primitives,draws[i].texture,draws[i].blend))
+                    game3ds_halt(435, "PICA vertex budget/draw", i);
+            }
+            if(replaying)room_render_replay(0);
+            if(room_index_count || rank_items)room_render_end();
+        }
+        room_index_count=0;
+        if(old_rows || ab) {
+            old_frame.commands+=svcGetSystemTick()-stamp;
+            old_frame.primitives+=primitive_count;
+            old_frame.draws+=render3ds_stats()->draw_calls;
         }
         last_draws = primitive_count; last_batches=draw_count;
         if (last_draws > max_draws) max_draws = last_draws;
@@ -1376,6 +1844,10 @@ static void integration_overlap_dispatch(int wait)
         uint64_t present=game_prof_begin();
         if(defer_present || vram_target_active){render3ds_end_psx_part();native_dirty=true;partial_flushes++;}
         else {render3ds_end_frame();native_dirty=false;}
+        if(old_rows || ab) {
+            unsigned usage=render3ds_stats()->command_buffer_usage*1000;
+            if(usage>old_frame.cmdpermille)old_frame.cmdpermille=usage;
+        }
         game_prof_end(GP_PRESENT,present);
         if(!vram_target_active)game3ds_gpu_frame_complete();
         last_submit_token=token;last_submit_display=display;
@@ -1403,17 +1875,13 @@ static void integration_overlap_dispatch(int wait)
         if (game_state == 7) title_frames++;
         if (game_state == 11 || game_state == 12) {
             map_frames++;
-            if (map_frames == 1 || !(map_frames % 300)) {
-#if !defined(SH_PLAYTEST)
-                checkpoint="MAP0_FRAME_SUBMITTED"; report();
-#endif
+            if (map_frames == 1 || map_frames == 60 || !(map_frames % 300)) {
+                if (diagnostic_input) {checkpoint="MAP0_FRAME_SUBMITTED"; report();}
             }
         }
         if (game_state == 7 && title_frames >= 60 && !title_submitted) {
             title_submitted = true; checkpoint = "TITLE_FRAME_SUBMITTED";
-#if !defined(SH_PLAYTEST)
-            report();
-#endif
+            if (diagnostic_input) report();
         }
     }
     if(wait)render3ds_wait_idle();
@@ -1442,20 +1910,29 @@ void game3ds_vram_target_begin(unsigned x,unsigned y,unsigned w,unsigned h,unsig
     if(vram_target_active || !w || !h || x+w>1024 || y+h>512 || view_width<w || view_width>400)
         game3ds_halt(462,"VRAM target bounds",0);
     game3ds_gpu_sync();
+    old_feedback_touch(x,y,w,h);
     vram_saved_token=last_submit_token;vram_saved_display=last_submit_display;vram_saved_dirty=native_dirty;
     if(!render3ds_select_vram_surface(true))game3ds_halt(462,"VRAM target select",0);
     vram_target_rect=(VramTarget){x,y,w,h};
     vram_target_width=view_width;vram_target_margin=(view_width-w)/2;
     unsigned pw=0,ph=0;
-    Render3dsTexture *seed=render3ds_texture_create_rows(w,h,vram_seed_row,&vram_target_rect,&pw,&ph);
-    if(!seed || !render3ds_begin_psx_frame(view_width,h))game3ds_halt(462,"VRAM target seed",0);
-    float u=(float)w/pw,v=1.0f-(float)h/ph;
-    float left=vram_target_margin,right=left+w;
-    Render3dsVertex q[6]={{left,0,0,0,1,1,1,1,1},{right,0,0,u,1,1,1,1,1},{left,h,0,0,v,1,1,1,1},
-        {right,0,0,u,1,1,1,1,1},{right,h,0,u,v,1,1,1,1},{left,h,0,0,v,1,1,1,1}};
-    render3ds_texture_psx_coverage(seed,3);render3ds_set_psx_mask(0);
-    if(!render3ds_draw_psx_triangles(q,6,seed,0))game3ds_halt(462,"VRAM target seed draw",0);
-    render3ds_end_psx_part();render3ds_texture_destroy(seed);
+    // A clear offscreen page already matches the render target clear
+    // including the mask bit. Avoid constructing a zero-filled texture.
+    static const uint16_t zero[400];
+    unsigned empty=1;
+    for(unsigned row=0;row<h;row++)
+        if(memcmp(vram.words+(y+row)*1024+x,zero,w*sizeof(uint16_t))) {empty=0;break;}
+    Render3dsTexture *seed=empty?NULL:render3ds_texture_create_rows(w,h,vram_seed_row,&vram_target_rect,&pw,&ph);
+    if((!empty && !seed) || !render3ds_begin_psx_frame(view_width,h))game3ds_halt(462,"VRAM target seed",0);
+    if(seed) {
+        float u=(float)w/pw,v=1.0f-(float)h/ph;
+        float left=vram_target_margin,right=left+w;
+        Render3dsVertex q[6]={{left,0,0,0,1,1,1,1,1},{right,0,0,u,1,1,1,1,1},{left,h,0,0,v,1,1,1,1},
+            {right,0,0,u,1,1,1,1,1},{right,h,0,u,v,1,1,1,1},{left,h,0,0,v,1,1,1,1}};
+        render3ds_texture_psx_coverage(seed,3);render3ds_set_psx_mask(0);
+        if(!render3ds_draw_psx_triangles(q,6,seed,0))game3ds_halt(462,"VRAM target seed draw",0);
+    }
+    render3ds_end_psx_part();if(seed)render3ds_texture_destroy(seed);
     vram_target_active=true;last_submit_token=game3ds_gpu_frame_token();last_submit_display=game3ds_gpu_display();native_dirty=false;
 }
 void game3ds_vram_target_end(void)
@@ -1463,12 +1940,61 @@ void game3ds_vram_target_end(void)
     if(!vram_target_active)return;
     game3ds_gpu_sync();
     VramTarget r=vram_target_rect;
-    if(vram_target_width>r.w)game3ds_feedback_capture(vram_target_width,r.h);
-    if(!render3ds_read_psx(vram_target_margin,0,r.w,r.h,vram.words+r.y*1024+r.x,1024))game3ds_halt(462,"VRAM target resolve",0);
+    uint16_t *dest=vram.words+r.y*1024+r.x;
+    if(old_fast_resolve && vram_target_width>r.w && vram_target_margin)
+        game3ds_feedback_page(vram_target_width,r.h,dest,r.w,r.h,vram_target_margin);
+    else {
+        if(vram_target_width>r.w)game3ds_feedback_capture(vram_target_width,r.h);
+        if(!render3ds_read_psx(vram_target_margin,0,r.w,r.h,dest,1024))game3ds_halt(462,"VRAM target resolve",0);
+    }
     vram.generation++;
     game3ds_gpu_dirty_rect(r.x,r.y,r.w,r.h);
     if(!render3ds_select_vram_surface(false))game3ds_halt(462,"VRAM target restore",0);
     vram_target_active=false;last_submit_token=vram_saved_token;last_submit_display=vram_saved_display;native_dirty=vram_saved_dirty;
+}
+// The lens-flare MoveImage writes canonical CPU VRAM, never a live
+// PICA allocation. Previously staged draws still need their old texels.
+// Refuse the merge on any possible image/CLUT dependency, even for
+// wrapped pages. Textures already submitted are independent copies.
+int game3ds_flare_write(unsigned x)
+{
+    if(!draw_count){old_feedback_barrier(2);return 0;}
+    if(!old_room_feedback || vram_target_active ||
+       game_state!=11 || !defer_present || (x!=784 && x!=792))return 0;
+    for(unsigned i=0;i<draw_count;i++) {
+        const struct GameDraw *d=&draws[i];
+        if(!d->textured)continue;
+        unsigned page=d->page,mode=(page>>7)&3;
+        if(page>0x19f || mode>2)return 0;
+        unsigned px=(page&15)*64;
+        if(!(page&16) && px<x+8 && px+(64u<<mode)>x) {
+            // The destination is tile aligned for all three texture
+            // formats. Test one primitive at a time; a batch can span
+            // the flare slot without any individual face sampling it.
+            const unsigned lo=(x-px)>>(1+mode),hi=lo+(4u>>mode);
+            unsigned node=d->first,offset=d->first;
+            for(unsigned j=0;j<d->primitives;j++) {
+                unsigned l=32,t=32,r=0,b=0;
+                if(d->textured==2) {
+                    const Render3dsVertex *p=room_vbo+room_list[node].base;
+                    for(unsigned k=0;k<4;k++)include_uv(p+k,&l,&t,&r,&b);
+                    node=room_list[node].next;
+                } else {
+                    unsigned n=primitive_sizes[d->first_primitive+j];
+                    for(unsigned k=0;k<n;k++)include_uv(staging_vertices+offset+k,&l,&t,&r,&b);
+                    offset+=n;
+                }
+                if(l<hi && r>lo && t<15 && b>14)return 0;
+            }
+        }
+        if(mode<2) {
+            unsigned cx=(d->clut&63)*16,cy=(d->clut>>6)&511;
+            if(cy>=112 && cy<120 && cx<x+8 && cx+(mode?256:16)>x)return 0;
+        }
+    }
+    Game3ds_FeedbackInvalidate(x,112,8,8);
+    game_texture_invalidate(&cache,(PsxRect){x,112,8,8});
+    return 1;
 }
 void game3ds_gpu_dirty(void)
 {
@@ -1480,34 +2006,51 @@ void game3ds_gpu_dirty_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
     Game3ds_FeedbackInvalidate(x,y,w,h);
     game_texture_invalidate(&cache,(PsxRect){x,y,w,h});
 }
+// Leave room for the original OT, including packets after the text.
+bool game3ds_outline_space(unsigned glyphs)
+{
+    return primitive_count+glyphs*5+384<DRAW_LIMIT &&
+           staged_vertices+(glyphs*5+384)*6<VERTEX_LIMIT;
+}
+Render3dsVertex *old_polygon_span(unsigned count,unsigned page,unsigned clut,unsigned textured,
+                                   unsigned blend,const int clip[4])
+{
+    if ((count != 3 && count != 6) || primitive_count == DRAW_LIMIT || count>VERTEX_LIMIT-staged_vertices)
+        game3ds_halt(436, "game draw budget", primitive_count);
+    struct GameDraw *d=draw_count ? &draws[draw_count-1] : NULL;
+    /* Merge only adjacent equal state. Painter/OT order is preserved. */
+    if (!d || d->page!=page || d->clut!=clut || d->textured!=textured || d->blend!=blend || d->mask!=game3ds_gpu_mask_bits || memcmp(d->clip,clip,sizeof(d->clip))) {
+        d=&draws[draw_count++]; d->first=staged_vertices; d->count=0;
+        d->first_primitive=primitive_count;d->primitives=0;
+        d->page=page; d->clut=clut; d->textured=textured; d->blend=blend; d->texture=NULL;
+        d->mask=game3ds_gpu_mask_bits;d->texture_source=0;
+        memcpy(d->clip,clip,sizeof(d->clip));
+    }
+    Render3dsVertex *out=staging_vertices+staged_vertices;
+    d->count+=count;staged_vertices+=count;
+    primitive_sizes[primitive_count++]=count;d->primitives++;
+    return out;
+}
 void game3ds_gpu_rect(const float *vertices, uint32_t count, uint32_t page, uint32_t clut, uint32_t textured, uint32_t blend)
 {
     int clip[4];game3ds_gpu_clip(&clip[0],&clip[1],&clip[2],&clip[3]);
-    unsigned feedback=(page&GAME_FEEDBACK_PAGE)!=0;
+    unsigned feedback=(page&GAME_FEEDBACK_PAGE)!=0,modulate=0;
     if(feedback) {
         clut=(unsigned)(vertices[5]*128+.5f)|((unsigned)(vertices[6]*128+.5f)<<8)|
             ((unsigned)(vertices[7]*128+.5f)<<16);
+        modulate=game_feedback_layer(page,clut);
+        if(modulate)clut=0x808080; // PICA modulates RGB. Alpha still carries STP.
         if(feedback_staged_color!=clut && draw_count)game3ds_gpu_sync();
         feedback_staged_color=clut;page=GAME_FEEDBACK_PAGE;
     } else page &= 0x19f|GAME_STATUS_FONT_PAGE; /* ABR is separate draw state. */
     if (!textured) page=clut=0;
     else if ((page>>7)==2) clut=0; /* 16-bit texels do not use a CLUT. */
-    if ((count != 3 && count != 6) || primitive_count == DRAW_LIMIT || count>VERTEX_LIMIT-staged_vertices)
-        game3ds_halt(436, "game draw budget", primitive_count);
-    struct GameDraw *d=draw_count ? &draws[draw_count-1] : NULL;
-    /* Merge only adjacent equal state. Painter/OT order is preserved. */
-    if (!d || d->page!=page || d->clut!=clut || d->textured!=textured || d->blend!=blend || d->mask!=game3ds_gpu_mask_bits || memcmp(d->clip,clip,sizeof(clip))) {
-        d=&draws[draw_count++]; d->first=staged_vertices; d->count=0;
-        d->first_primitive=primitive_count;d->primitives=0;
-        d->page=page; d->clut=clut; d->textured=textured; d->blend=blend; d->texture=NULL;
-        d->mask=game3ds_gpu_mask_bits;
-        memcpy(d->clip,clip,sizeof(clip));
-    }
-    Render3dsVertex *out=staging_vertices+staged_vertices;
-    memcpy(out,vertices,count*sizeof(*out));d->count+=count;staged_vertices+=count;
-    if(feedback)for(unsigned i=0;i<count;i++)out[i].r=out[i].g=out[i].b=1;
-    primitive_sizes[primitive_count++]=count;d->primitives++;
+    Render3dsVertex *out=old_polygon_span(count,page,clut,textured,blend,clip);
+    memcpy(out,vertices,count*sizeof(*out));
+    if(feedback && !modulate)for(unsigned i=0;i<count;i++)out[i].r=out[i].g=out[i].b=1;
     float alpha = blend == 1 ? 0.5f : blend == 4 ? 0.25f : 1.0f;
+    // A sprite can carry the same packed stereo attribute as a polygon.
+    if(vertices[8]>1.f)alpha=vertices[8];
     for (unsigned i=0; i<count; i++) out[i].a = alpha;
 }
 int game3ds_gpu_readback(uint32_t x,uint32_t y,uint32_t w,uint32_t h,uint16_t *out,uint32_t stride)
@@ -1517,6 +2060,25 @@ int game3ds_gpu_resolve(uint32_t x,uint32_t y,uint32_t w,uint32_t h,uint32_t ow,
 int main(void)
 {
     gfxInitDefault();
+    model_result=APT_CheckNew3DS(&game3ds_is_new);
+    if(R_FAILED(model_result)) game3ds_is_new=false;
+    room_configure();
+    old_fast_resolve=1;
+    old_scaled=old_check=1;
+    old_spu_mixer(game3ds_is_new?0:2);
+    old_light=old_geometry=1;
+    game_cpu_audit_init(0);
+    FILE *mode=fopen("sdmc:/3ds/silenthill/old_profile.txt","rb");
+    if(mode) {
+        int value=fgetc(mode);
+        fclose(mode);
+        if(value>='0' && value<='3') {
+            old_geometry=(value-'0')&1;
+            old_light=((value-'0')>>1)&1;
+            old_rows=calloc(OLD_RING,sizeof(*old_rows));
+            old_recording=old_rows!=NULL;
+        }
+    }
     hp_led_ready = R_SUCCEEDED(mcuHwcInit());
     GSPGPU_SetLcdForceBlack(true);
     /* Initialize both CPU framebuffer pairs before allowing scanout. Render
@@ -1529,7 +2091,7 @@ int main(void)
         gfxFlushBuffers();gfxSwapBuffers();gspWaitForVBlank();
     }
     GSPGPU_SetLcdForceBlack(false);
-    lower_console_instance=consoleInit(GFX_BOTTOM, NULL); gfxSetDoubleBuffering(GFX_BOTTOM,false); osSetSpeedupEnable(true);
+    lower_console_instance=consoleInit(GFX_BOTTOM, NULL); gfxSetDoubleBuffering(GFX_BOTTOM,false); if(game3ds_is_new)osSetSpeedupEnable(true);
     if (!setjmp(exit_game)) {
         FILE *attack_debug=fopen("sdmc:/3ds/silenthill/stage8_debug.txt","rb");
         if(attack_debug) {
@@ -1599,6 +2161,8 @@ int main(void)
         }
         game_audio_init();
         settings_load();
+        camera_settings_load();
+        if(!game3ds_is_new)camera_mode=0;
         lower_lcd_ready=1;
         if(R_SUCCEEDED(lower_lcd_get(&lower_lcd_normal)) && lower_lcd_normal>=16 && lower_lcd_normal<=172)
             lower_lcd_level=lower_lcd_normal;
@@ -1619,10 +2183,12 @@ int main(void)
         game3ds_run(&fs_result, &vram);
 #endif
     }
-    game3ds_gpu_sync(); game_audio_shutdown(); game_audio_cd_close(); stage4_fs_game_close(); report();
+    ab_finish_run();
+    game3ds_gpu_sync(); old_feedback_flush(); room_release(); game_audio_shutdown(); game_audio_cd_close(); stage4_fs_game_close(); report();
+    old_save();
     lower_backlight(1);
     lower_console();consoleClear();gfxFlushBuffers();gfxScreenSwapBuffers(GFX_BOTTOM,false);
-    while (aptMainLoop()) {
+    while (!ab_exit_requested && aptMainLoop()) {
         hidScanInput();
         if (hidKeysDown() & KEY_START) break;
         printf("\x1b[HStage 10 ORIGINAL MAINLOOP\n%s\n%s\nFAIL %lu / %.48s\nDetail %lu file %lu\nState %lu step %lu\nReads %lu uploads %lu\nReport %s\nSTART: exit\n",
@@ -1634,7 +2200,11 @@ int main(void)
     }
     free(feedback_words);feedback_words=NULL;
     if (hp_led_ready) {
+    #ifdef SH_MCU_COMMON
+        MCU_InfoLedPattern off = {0};
+#else
         InfoLedPattern off = {0};
+#endif
         MCUHWC_SetInfoLedPattern(&off);
         mcuHwcExit();
     }

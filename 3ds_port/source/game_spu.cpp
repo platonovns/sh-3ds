@@ -100,6 +100,8 @@ void game_spu_init(void) { Guard g; spu.Reset(); released=0xffffff;
     lt_resets++;
 #endif
 }
+static unsigned bypass;
+void game_spu_bypass(unsigned off) { Guard g; bypass=off; }
 void game_spu_render(int16_t *out,uint32_t frames) {
     uint64_t locked=game_prof_begin();
     Guard g;
@@ -117,7 +119,7 @@ void game_spu_render(int16_t *out,uint32_t frames) {
             ++diag.enabled_blocks;got=game_xa_pull(cd,n);diag.input_frames+=got;
             if(active)++diag.active_enabled_blocks;
             for(uint32_t i=0;i<got*2;i++)diag.input_nonzero+=cd[i]!=0;
-            for(uint32_t i=0;i<got;i++)spu.PushCdStereoFrame(cd[i*2],cd[i*2+1]);
+            if(!bypass)for(uint32_t i=0;i<got;i++)spu.PushCdStereoFrame(cd[i*2],cd[i*2+1]);
         } else if(active)++diag.disabled_active_blocks;
         int16_t l,r;
         if(got) {
@@ -126,10 +128,24 @@ void game_spu_render(int16_t *out,uint32_t frames) {
             spu.GetCurrentMasterVolume(&l,&r);diag.current_master_left=l;diag.current_master_right=r;
         }
         if(xa_time && game_prof_enabled)game_prof_audio_add(GP_XA_PCM,game_prof_clock()-xa_time);
+        if(bypass) {
+            // Keep the XA clock moving without executing any SPU voices,
+            // interpolation, ADSR, mixing or reverb. Preserve register writes.
+            for(uint32_t i=0;i<got*2;i++) {
+                int gain=(i&1)?diag.cd_right:diag.cd_left;
+                int master=(i&1)?diag.current_master_right:diag.current_master_left;
+                int v=((int(cd[i])*gain)>>15)*master>>15;
+                out[i]=v<-32768?-32768:v>32767?32767:v;
+            }
+            for(uint32_t i=got*2;i<n*2;i++)out[i]=0;
+            diag.last_cd_nonzero=0;
+            out+=n*2;frames-=n;
+            continue;
+        }
         uint64_t core_time=game_prof_begin();
         spu.RenderFrames(out,n);
         if(core_time && game_prof_enabled)game_prof_audio_add(GP_SPU,game_prof_clock()-core_time);
-        diag.last_cd_nonzero=spu.nativeCdNonzero-before;
+        diag.last_cd_nonzero+=spu.nativeCdNonzero-before;
         if(got)for(uint32_t i=0;i<n*2;i++)diag.final_nonzero+=out[i]!=0;
         if(active)for(uint32_t i=0;i<n*2;i++)diag.final_active_nonzero+=out[i]!=0;
         out+=n*2;frames-=n;
@@ -196,7 +212,7 @@ unsigned int SpuSetReverbVoice(int on,unsigned int mask) { Guard g;spu.SetVoiceR
 unsigned int SpuGetReverbVoice(void) { Guard g;return spu.GetVoiceReverbSendMask(); }
 void SpuSetCommonAttr(SpuCommonAttr *a) { Guard g;spu.SetCommonAttr(*a); }
 void game_spu_xa_submitted(uint32_t frames,uint32_t nonzero)
-{ Guard g;if(diag.last_cd_nonzero){diag.submitted_frames+=frames;diag.submitted_nonzero+=nonzero;} }
+{ Guard g;if(diag.last_cd_nonzero){diag.submitted_frames+=frames;diag.submitted_nonzero+=nonzero;diag.last_cd_nonzero=0;} }
 void game_spu_audio_report(FILE *out)
 {
     Diagnostics v;uint32_t cd_nz,cd_peak,enabled;int16_t cl,cr,ml,mr;

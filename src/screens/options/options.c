@@ -1,4 +1,7 @@
 #include "game.h"
+#ifdef SH_3DS_GAME
+#include "game3ds.h"
+#endif
 
 #include <memory.h>
 #include <psyq/libetc.h>
@@ -10,18 +13,22 @@
 #include "bodyprog/math/math.h"
 #include "bodyprog/screen/screen_data.h"
 #include "bodyprog/screen/screen_draw.h"
+#include "bodyprog/screen/background_draw.h"
 #include "bodyprog/sound/sound_system.h"
 #include "bodyprog/text/text_debug_draw.h"
 #include "bodyprog/text/text_draw.h"
 #include "screens/options.h"
 #include "screens/stream/stream.h"
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
 #include <ctype.h>
 #include "pc_config.h"
 #endif
 
 #define LINE_CURSOR_TIMER_MAX 8
-#ifdef SH_PC_PORT
+#ifdef SH_3DS_PORT
+#define OPT_VOLUME_BAR_DX 0
+#endif
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
 #include <stdio.h>
 #include <string.h>
 #include "sh_log.h"
@@ -29,10 +36,12 @@
 #include "pc_mouse_cursor.h"
 #include "map_registry.h"
 #include "lang_text.h" /* PAL Language row (title-screen options) */
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
 #include "lang_quick.h" /* quick-menu row values */
 #endif
 #include "lang_pack.h" /* PC-side pack language label (Polish) */
+#endif
+#ifdef SH_PC_PORT
 #define LAYER_24   PSX_OT_OFS(24)
 #define LAYER_40   PSX_OT_OFS(40)
 #define LAYER_36   PSX_OT_OFS(36)
@@ -65,7 +74,7 @@ static s32 g_ExtraOptionsMenu_BulletMultMax;
 // MAIN AND EXTRA OPTION SCREEN
 // ========================================
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
 /* ============================================================================
  *  PC OPTIONS MENU  (repurposes the "Screen Position" main-menu entry)
  *
@@ -77,7 +86,7 @@ static s32 g_ExtraOptionsMenu_BulletMultMax;
  *  main options menu (like every other submenu). Modeled on Extra Options. */
 
 /* Live render globals mirrored for realtime settings (defined in PsyCross /
- * main_pc.c — the same ones main_pc.c seeds from g_PcConfig at boot). */
+ * main_pc.c РІР‚вЂќ the same ones main_pc.c seeds from g_PcConfig at boot). */
 extern int g_cfg_psxDither;
 extern int g_cfg_textureFilter;
 extern int g_cfg_bilinearFiltering;
@@ -104,11 +113,11 @@ extern float g_PsyX_FlashlightSize;
  * The Sound menu's Voice slider drives g_PcXaVolume separately. */
 extern float g_PcFmvVolume;
 
-/* The volume-bar labels are far longer once translated ("Głośność Efektów",
- * "Musiklautstärke") than the English "BGM Volume" the retail x=184 bar origin
+/* The volume-bar labels are far longer once translated ("GР•вЂљoР•вЂєnoР•вЂєР”вЂЎ EfektР“С–w",
+ * "MusiklautstР“В¤rke") than the English "BGM Volume" the retail x=184 bar origin
  * was placed for, so the label ran into the bar. Nudge the bars, their notch
  * hit-test, and their selection arrows right by this many (authored, pre-160)
- * pixels in every language — the widescreen 2D layer has ample room on the
+ * pixels in every language РІР‚вЂќ the widescreen 2D layer has ample room on the
  * right, and English still sits comfortably clear. */
 #define OPT_VOLUME_BAR_DX 28
 
@@ -120,11 +129,11 @@ static s32 g_PcOptionsMenu_Page       = 0; /* 0 = Graphics, 1 = System, 2 = Cont
 /* Mouse hover moves the selection WITHOUT resetting g_Options_SelectionHighlightTimer:
  * a reset re-arms the LINE_CURSOR_TIMER_MAX gate, which then swallows the click that
  * follows the hover a fraction of a second later. But the underline's endpoints are
- * statics inside the highlight draws, recomputed ONLY when that timer is 0 — so the
+ * statics inside the highlight draws, recomputed ONLY when that timer is 0 РІР‚вЂќ so the
  * bullet followed the mouse while the underline stayed where the keyboard left it.
  *
  * This asks the next highlight draw to recompute its endpoints once. Prev == Selected
- * at that point, so from == to and the underline snaps to the row instead of sliding —
+ * at that point, so from == to and the underline snaps to the row instead of sliding РІР‚вЂќ
  * which is the right behaviour for a pointer that is already there. */
 s32 g_PcOptions_HighlightSnap = 0;
 
@@ -134,8 +143,8 @@ enum { PCK_INT, PCK_RES, PCK_FILTER, PCK_WINMODE, PCK_VSYNC, PCK_SLIDER, PCK_MAP
  * leaving a full empty row beneath it while the pages ran off the BOTTOM of the
  * 240-line screen. Starting at 40 reclaims that row for every page. Everything that
  * is positioned per-row moves with it: the two string draws, the mouse hit-test in
- * Options_PcOptionsMenu_Control, and — in the centred quad space the highlight and
- * bullets are authored in — HIGHLIGHT_OFFSET_Y and the bullet quad Y's. */
+ * Options_PcOptionsMenu_Control, and РІР‚вЂќ in the centred quad space the highlight and
+ * bullets are authored in РІР‚вЂќ HIGHLIGHT_OFFSET_Y and the bullet quad Y's. */
 #define PCOPT_LINE_BASE_Y 40
 
 typedef struct {
@@ -246,7 +255,7 @@ static const s_PcOpt PCOPT_S[] = {
  * and the invert toggles. (The New-Game start Map row now lives on page 4.) */
 static const s_PcOpt PCOPT_C[] = {
     { "2D_Controls",       &g_PcConfig.control2d,        "control_2d",             VAL_ONOFF, 2, LBL_ONOFF, NULL, 1, PCK_INT },
-    /* control_2d_snap is config-only now — the default turn-into-the-direction 2D
+    /* control_2d_snap is config-only now РІР‚вЂќ the default turn-into-the-direction 2D
      * control is what players expect, so the in-game toggle was dropped. The key
      * still loads from config.cfg (pc_config.c) for anyone who wants instant snap. */
     { "Mouse_Sensitivity", NULL, "mouse_sensitivity",      NULL, 0, NULL, NULL, 1, PCK_SLIDER, &g_PcConfig.mouseSensitivity,      NULL, 0.1f, 4.0f, 0.1f },
@@ -267,7 +276,7 @@ static const s_PcOpt PCOPT_C[] = {
 /* Page 4 (Camera): the aiming + alternate-camera options. A page fits ~12 lines
  * (PCOPT_LINE_BASE_Y 40 + 16/row on a 240-line screen) and this one had reached
  * that limit, so Crosshair moved to the System page and the New-Game start Map
- * row to the Graphics page — both of which had spare rows. Third_Person_FOV
+ * row to the Graphics page РІР‚вЂќ both of which had spare rows. Third_Person_FOV
  * lives with First_Person_FOV on the Controls page. */
 static const s_PcOpt PCOPT_T[] = {
     /* The minimap rows moved to the HUD page (PCOPT_H) when the low-health
@@ -330,7 +339,7 @@ static void PcMouse_InjectCancel(void)
 }
 
 /* A value-cycle step: toggle rows read clickedBtnFlags, sliders/volumes read
- * pulsedBtnFlags — set both, like a fresh physical press does. */
+ * pulsedBtnFlags РІР‚вЂќ set both, like a fresh physical press does. */
 static void PcMouse_InjectDir(int dir)
 {
     u32 flag = (dir > 0) ? ControllerFlag_LStickRight : ControllerFlag_LStickLeft;
@@ -500,7 +509,7 @@ static void PcOpt_Adjust(const s_PcOpt* e, int dir)
     }
 }
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
 /* ---- Quick options overlay (pc_quick_options.c, F9) ----
  * The overlay drives the SAME rows as the PC Options screen through this
  * opaque handle API, so labels, value cycling, config saving and live-apply
@@ -1183,7 +1192,7 @@ void Pc_Options_ResetToDefaults(void)
     SH_DBG_ECHO("Settings reset to defaults (resolution and window mode kept).");
 }
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
 #include <SDL.h>
 #include "pc_confirm_dialog.h"
 #include "pc_controls_screen.h"
@@ -1274,7 +1283,7 @@ void Options_PcOptionsMenu_Control(void)
     if (g_GameWork.gameStateSteps[0] != OptionsMenuState_PcOptions)
         return;
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     if (PcOpt_ResetConfirm_Run())
         return; /* dialog owns input this frame */
 #endif
@@ -1303,7 +1312,7 @@ void Options_PcOptionsMenu_Control(void)
              * the row is pinned (so the vertical wobble of a drag can't hover
              * onto a neighbour) and pointer travel is accumulated into value
              * steps. Right or up raises, left or down lowers, so either axis
-             * feels natural. Committed once on release — see
+             * feels natural. Committed once on release РІР‚вЂќ see
              * PcOpt_SliderDragApply. */
             static int s_dragRow  = -1;
             static int s_dragX    = 0;
@@ -1379,7 +1388,7 @@ void Options_PcOptionsMenu_Control(void)
             }
             else if (s_dragRow >= 0)
             {
-                /* Pointer left the viewport mid-drag — commit and let go. */
+                /* Pointer left the viewport mid-drag РІР‚вЂќ commit and let go. */
                 if (s_dragMoved && s_dragRow < count)
                     PcOpt_SliderDragCommit(&tbl[s_dragRow]);
                 s_dragRow = -1;
@@ -1479,7 +1488,7 @@ static void Options_PcOptionsMenu_EntryStringsDraw(void)
     Gfx_Strings2dLayerIdxSet(8);
     Gfx_StringDraw(HEADING, DEFAULT_MAP_MESSAGE_LENGTH);
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     /* Reset hint, top-right by the heading (same layer). Highlighted while the
      * confirm dialog is up. Underscores render as spaces: "[R] Reset". */
     {
@@ -1515,7 +1524,7 @@ static void Options_PcOptionsMenu_ConfigDraw(void)
     char           buf[24];
     /* System's and Controls'/Camera's labels run long ("Disable Culling",
      * "Mouse Sensitivity", "Camera Collision"), so push their value column right
-     * to clear them — but no further: System's widest value ("C_+_Shadows",
+     * to clear them РІР‚вЂќ but no further: System's widest value ("C_+_Shadows",
      * 109px) must still end before the 320px clip (its labels end by ~196, so
      * 204 clears both ways). Controls and Camera hold only short values (numbers
      * and On/Off), so they can afford 240. */
@@ -1606,6 +1615,111 @@ static void Options_PcOptionsMenu_SelectionHighlightDraw(void)
 }
 #endif /* SH_PC_PORT */
 
+#ifdef SH_3DS_GAME
+#include "text_options.h"
+extern _Bool game3ds_is_new;
+static unsigned s_3ds_page, s_3ds_selection, text_row;
+static int text_dirty;
+
+static void Options_TextMenu(void)
+{
+    static const char *const labels[]={"Text_for","Depth","Outline","Frame","Subtitles","Reset_style","Back"};
+    static const char *const planes[]={"Far_3","Far_2","Far_1","Screen","Near_1","Near_2","Near_3","Near_4","Near_5"};
+    static const char *const outlines[]={"Off","Soft","Black"};
+    static const char *const frames[]={"Off","Shade","Border"};
+    TextOptions *style=&game_text[game_text_preview-1];
+    const char *values[]={game_text_preview==1?"Interaction":"Cutscene",planes[style->depth],
+        outlines[style->outline],frames[style->frame],game_subtitles?"On":"Off","",""};
+    u32 clicked=g_Controller0->clickedBtnFlags,pulse=g_Controller0->pulsedGuiBtnFlags;
+    unsigned rows[7],n=0;
+    Screen_BackgroundImgDraw(&g_ItemInspectionImg);
+    Gfx_StringSetColor(StringColorId_White);
+    Gfx_Strings2dLayerIdxSet(8);
+    Gfx_StringSetPosition(100,20);Gfx_StringDraw("TEXT_OPTIONS",20);
+    for(unsigned id=0;id<7;id++){
+        if((id==1 && !game3ds_is_new) || (id==4 && game_text_preview==1))continue;
+        rows[n]=id;
+        int y=48+18*n;
+        Gfx_StringSetPosition(36,y);Gfx_StringDraw(n==text_row?">":"_",2);
+        Gfx_StringSetPosition(52,y);Gfx_StringDraw((char*)labels[id],20);
+        if(id<5){Gfx_StringSetPosition(176,y);Gfx_StringDraw((char*)values[id],20);}
+        n++;
+    }
+    Gfx_StringSetPosition(42,186);Gfx_StringDraw("Left_/_Right_to_change",30);
+    Gfx_StringsReset2dLayerIdx();
+    unsigned id=rows[text_row];
+    int enter=!!(clicked & g_GameWork.config.controllerConfig.enter);
+    if((clicked & g_GameWork.config.controllerConfig.cancel) || (enter && id==6)) {
+        if(text_dirty)game_text_commit();
+        game_text_preview=0;
+        return;
+    }
+    if(pulse & ControllerFlag_LStickUp)text_row=(text_row+n-1)%n;
+    else if(pulse & ControllerFlag_LStickDown)text_row=(text_row+1)%n;
+    else if(enter || (pulse & (ControllerFlag_LStickLeft|ControllerFlag_LStickRight))) {
+        int d=(pulse&ControllerFlag_LStickLeft)?-1:1;
+        switch(id) {
+            case 0: game_text_preview=3-game_text_preview;break;
+            case 1:
+                if((d<0 && !style->depth) || (d>0 && style->depth==8))return;
+                style->depth+=d;break;
+            case 2: style->outline=(style->outline+3+d)%3;break;
+            case 3: style->frame=(style->frame+3+d)%3;break;
+            case 4: game_subtitles=!game_subtitles;break;
+            case 5: if(!enter)return;
+                    *style=(TextOptions){TEXT_SCREEN,0,0};break;
+            default:return;
+        }
+        if(id)text_dirty=1;
+        Sd_PlaySfx(Sfx_MenuMove,0,64);
+    }
+}
+static void Options_3dsMenu_Control(void)
+{
+    if(game_text_preview){Options_TextMenu();return;}
+    static const char *const labels[]={"Gameplay", "Controls", "Counter", "HUD_text", "Map_bright",
+        "Memory_Card", "HP_indicator", "HUD", "Map", "Lower_auto", "Map_invert", "Camera",
+        "Cam_sens", "Run_mode", "Language", "Invert_X", "Invert_Y", "Subtitles", "Reticle"};
+    unsigned items[19],total=game3ds_option_list(items),pages=(total+5)/6;
+    unsigned first=(s_3ds_page%pages)*6, count=total-first>6?6:total-first;
+    u32 clicked=g_Controller0->clickedBtnFlags, pulse=g_Controller0->pulsedGuiBtnFlags;
+    Screen_BackgroundImgDraw(&g_ItemInspectionImg);
+    Gfx_StringSetColor(StringColorId_White);
+    Gfx_Strings2dLayerIdxSet(8);
+    Gfx_StringSetPosition(100,20); Gfx_StringDraw("3DS_OPTIONS",20);
+    for(unsigned i=0;i<count;i++) {
+        char value[32]; game3ds_native_option_format(items[first+i],value,sizeof(value));
+        Gfx_StringSetPosition(44,48+16*i); Gfx_StringDraw(i==s_3ds_selection?">":"_",2);
+        Gfx_StringSetPosition(60,48+16*i); Gfx_StringDraw((char *)labels[items[first+i]],20);
+        Gfx_StringSetPosition(184,48+16*i); Gfx_StringDraw(value,24);
+    }
+    Gfx_StringSetPosition(44,48+16*count); Gfx_StringDraw(s_3ds_selection==count?">":"_",2);
+    Gfx_StringSetPosition(60,48+16*count); Gfx_StringDraw("Text_options",20);
+    Gfx_StringSetPosition(44,64+16*count); Gfx_StringDraw(s_3ds_selection==count+1?">":"_",2);
+    Gfx_StringSetPosition(60,64+16*count); Gfx_StringDraw("Next_page",20);
+    Gfx_StringSetPosition(44,80+16*count); Gfx_StringDraw(s_3ds_selection==count+2?">":"_",2);
+    Gfx_StringSetPosition(60,80+16*count); Gfx_StringDraw("Back",20);
+    Gfx_StringsReset2dLayerIdx();
+    if(pulse & ControllerFlag_LStickUp) s_3ds_selection=(s_3ds_selection+count+2)%(count+3);
+    else if(pulse & ControllerFlag_LStickDown) s_3ds_selection=(s_3ds_selection+1)%(count+3);
+    else if(clicked & g_GameWork.config.controllerConfig.cancel) {
+        g_GameWork.gameStateSteps[0]=OptionsMenuState_MainOptions;
+        g_Options_SelectionHighlightTimer=0; return;
+    } else if(s_3ds_selection<count &&
+              (pulse & (ControllerFlag_LStickLeft|ControllerFlag_LStickRight))) {
+        int delta=(pulse & ControllerFlag_LStickLeft)?-1:1;
+        Sd_PlaySfx(game3ds_native_option_adjust(items[first+s_3ds_selection],delta)?Sfx_MenuMove:Sfx_MenuError,0,64);
+    } else if(clicked & g_GameWork.config.controllerConfig.enter) {
+        if(s_3ds_selection==count){text_row=0;text_dirty=0;game_text_preview=1;}
+        else if(s_3ds_selection==count+1) {s_3ds_page=(s_3ds_page+1)%pages;s_3ds_selection=0;}
+        else if(s_3ds_selection==count+2) {
+            g_GameWork.gameStateSteps[0]=OptionsMenuState_MainOptions;
+            g_Options_SelectionHighlightTimer=0;
+        } else game3ds_native_option_adjust(items[first+s_3ds_selection],1);
+    }
+}
+#endif
+
 void GameState_Options_Update(void) // 0x801E2D44
 {
     s32 unlockedOptFlags;
@@ -1624,6 +1738,11 @@ void GameState_Options_Update(void) // 0x801E2D44
     // Handle options menu state.
     switch (g_GameWork.gameStateSteps[0])
     {
+#ifdef SH_3DS_GAME
+        case OptionsMenuState_3dsOptions:
+            Options_3dsMenu_Control();
+            break;
+#endif
         case OptionsMenuState_EnterMainOptions:
             DrawSync(SyncMode_Wait);
 
@@ -1737,7 +1856,7 @@ void GameState_Options_Update(void) // 0x801E2D44
                 g_SysWork.counters_1C[1]              = 0;
                 g_GameWork.gameStateSteps[1] = 0;
                 g_GameWork.gameStateSteps[2] = 0;
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
                 /* Opened on entry, once per visit: a visit left by the
                  * Select+Start warm reset never reaches the screen's own close,
                  * so the screen cannot tell the next visit is a new one. */
@@ -1761,6 +1880,9 @@ void GameState_Options_Update(void) // 0x801E2D44
         case OptionsMenuState_LeaveMainOptions:
             if (ScreenFade_IsFinished())
             {
+#ifdef SH_3DS_GAME
+                Game3ds_OriginalOptionsSave();
+#endif
                 // TODO: Likely `Game_StateSetPrevious` inline, but `gameState`/`gameStatePrev` loads inside are switched?
 
                 e_GameState prevGameState = g_GameWork.gameStatePrev;
@@ -1804,7 +1926,7 @@ void GameState_Options_Update(void) // 0x801E2D44
             }
             break;
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         case OptionsMenuState_EnterPcOptions:
             if (ScreenFade_IsFinished())
             {
@@ -1843,7 +1965,7 @@ void GameState_Options_Update(void) // 0x801E2D44
         case OptionsMenuState_EnterBrightness:
         case OptionsMenuState_EnterController:
         case OptionsMenuState_EnterExtraOptions:
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         case OptionsMenuState_EnterPcOptions:
 #endif
             Options_MainOptionsMenu_Control();
@@ -1854,7 +1976,7 @@ void GameState_Options_Update(void) // 0x801E2D44
             Options_ExtraOptionsMenu_Control();
             break;
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         case OptionsMenuState_PcOptions:
         case OptionsMenuState_LeavePcOptions:
             Options_PcOptionsMenu_Control();
@@ -1870,7 +1992,7 @@ void Options_ExtraOptionsMenu_Control(void) // 0x801E318C
     Options_ExtraOptionsMenu_SelectionHighlightDraw();
     Options_Menu_VignetteDraw();
     Screen_BackgroundImgDraw(&g_ItemInspectionImg);
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     Pc_MouseCursor_Show();
 #endif
 
@@ -1893,7 +2015,7 @@ void Options_ExtraOptionsMenu_Control(void) // 0x801E318C
     {
         g_ExtraOptionsMenu_PrevSelectedEntry = g_ExtraOptionsMenu_SelectedEntry;
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         /* Mouse: hover selects (snapping), click / wheel cycles the value
          * (every row here is a value row), right-click backs out via the
          * cancel handler at the bottom. Rows start at y=64 on this screen. */
@@ -2008,7 +2130,7 @@ void Options_ExtraOptionsMenu_Control(void) // 0x801E318C
                         g_GameWork.config.extraBloodColor = BloodColor_Black;
                         break;
                 }
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
                 /* Mirror the legit blood-color choice so Map_EffectTexturesLoad
                  * can restore it after per-map corruption (#41). */
                 {
@@ -2132,7 +2254,11 @@ void Options_MainOptionsMenu_Control(void) // 0x801E3770
     Screen_BackgroundImgDraw(&g_ItemInspectionImg);
     Options_MainOptionsMenu_BgmVolumeBarDraw();
     Options_MainOptionsMenu_SfxVolumeBarDraw();
-#ifdef SH_PC_PORT
+#ifdef SH_3DS_GAME
+    Gfx_StringSetPosition(80, 40);
+    Gfx_StringDraw("SELECT:_RESET", 16);
+#endif
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     Options_MainOptionsMenu_FmvVolumeBarDraw();
     Pc_MouseCursor_Show();
 #endif
@@ -2157,9 +2283,24 @@ void Options_MainOptionsMenu_Control(void) // 0x801E3770
         return;
     }
 
+#ifdef SH_3DS_GAME
+    if (g_Controller0->clickedBtnFlags & ControllerFlag_Select)
+    {
+        Settings_RestoreDefaults();
+        g_GameWork.config.screenPositionX=0; g_GameWork.config.screenPositionY=0;
+        g_GameWork.config.soundType=0; g_GameWork.config.autoLoad=0;
+        g_GameWork.config.extraViewCtrl=0; g_GameWork.config.extraViewMode=0;
+        g_GameWork.config.extraRetreatTurn=0; g_GameWork.config.extraWalkRunCtrl=0;
+        g_GameWork.config.extraAutoAiming=0; g_GameWork.config.extraBulletAdjust=0;
+        Settings_ScreenAndVolUpdate();
+        Sd_PlaySfx(Sfx_MenuConfirm, 0, 64);
+        return;
+    }
+#endif
+
     g_MainOptionsMenu_PrevSelectedEntry = g_MainOptionsMenu_SelectedEntry;
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     /* Mouse: hover selects (snapping past the highlight timer so the follow-up
      * click isn't swallowed), click enters the submenu rows / cycles the value
      * rows, click-drag on a volume bar walks the volume to the pointed notch
@@ -2278,6 +2419,16 @@ void Options_MainOptionsMenu_Control(void) // 0x801E3770
     // Handle config change.
     switch (g_MainOptionsMenu_SelectedEntry)
     {
+#ifdef SH_3DS_GAME
+        case MainOptionsMenuEntry_3dsOptions:
+            if(g_Controller0->clickedBtnFlags & g_GameWork.config.controllerConfig.enter) {
+                s_3ds_page=0;s_3ds_selection=0;
+                g_GameWork.gameStateSteps[0]=OptionsMenuState_3dsOptions;
+                Sd_PlaySfx(Sfx_MenuConfirm,0,64);
+                return;
+            }
+            break;
+#endif
         case MainOptionsMenuEntry_Exit:
             // Exit menu to gameplay.
             if (g_Controller0->clickedBtnFlags & (g_GameWorkPtr->config.controllerConfig.enter |
@@ -2314,7 +2465,7 @@ void Options_MainOptionsMenu_Control(void) // 0x801E3770
                 Sd_PlaySfx(Sfx_MenuConfirm, 0, 64);
 
                 ScreenFade_Start(true, false, false);
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
                 g_GameWork.gameStateSteps[0] = OptionsMenuState_EnterPcOptions;
 #else
                 g_GameWork.gameStateSteps[0] = OptionsMenuState_EnterScreenPos;
@@ -2347,15 +2498,20 @@ void Options_MainOptionsMenu_Control(void) // 0x801E3770
             break;
 
         case MainOptionsMenuEntry_Vibration:
+#ifdef SH_3DS_GAME
+            if (g_Controller0->clickedBtnFlags & (ControllerFlag_LStickRight | ControllerFlag_LStickLeft))
+                Sd_PlaySfx(Sfx_MenuError, 0, 64);
+#else
             if (g_Controller0->clickedBtnFlags & (ControllerFlag_LStickRight | ControllerFlag_LStickLeft))
             {
                 Sd_PlaySfx(Sfx_MenuMove, 0, 64);
                 g_GameWork.config.vibrationEnabled = !g_GameWork.config.vibrationEnabled << 7;
             }
+#endif
             break;
 
         case MainOptionsMenuEntry_AutoLoad:
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
             /* PAL: this row is Language when the menu was entered from the
              * title screen (retail SLES had a front-end Language option). */
             if (Pc_LangMenuRowActive())
@@ -2384,7 +2540,7 @@ void Options_MainOptionsMenu_Control(void) // 0x801E3770
             break;
 
         case MainOptionsMenuEntry_Sound:
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         {
             /* PC: this row selects the SPEAKER LAYOUT (same audio_output the
              * launcher writes), not the PSX stereo/mono mix. Internal mixing is
@@ -2479,11 +2635,15 @@ void Options_MainOptionsMenu_Control(void) // 0x801E3770
 
             vol = CLAMP(vol, 0, OPT_SOUND_VOLUME_MAX);
 
+#ifdef SH_3DS_GAME
+            Sd_SetVolume(OPT_SOUND_VOLUME_MAX, g_GameWork.config.volumeBgm, vol);
+#else
             Sd_SetVolume(OPT_SOUND_VOLUME_MAX, vol, g_GameWork.config.volumeSe);
+#endif
             g_GameWork.config.volumeSe = vol;
             break;
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         case MainOptionsMenuEntry_FmvVolume:
         {
             /* PC-only: XA cutscene-voice stream volume ("Voice"). Mirrors the
@@ -2575,7 +2735,7 @@ void Options_MainOptionsMenu_SfxVolumeBarDraw(void) // 0x801E3F90
     Options_MainOptionsMenu_VolumeBarDraw(1, g_GameWork.config.volumeSe);
 }
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
 void Options_MainOptionsMenu_FmvVolumeBarDraw(void)
 {
     extern float g_PcXaVolume;
@@ -2735,7 +2895,7 @@ void Options_MainOptionsMenu_EntryStringsDraw(void) // 0x801E42EC
         "Exit",
         "Brightness_Level",
         "Controller_Config",
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         "PC_Options",
 #else
         "Screen_Position",
@@ -2745,13 +2905,16 @@ void Options_MainOptionsMenu_EntryStringsDraw(void) // 0x801E42EC
         "Sound",
         "BGM_Volume",
         "SE_Volume"
-#ifdef SH_PC_PORT
+#ifdef SH_3DS_GAME
+        , "3DS_Options"
+#endif
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         ,
         "Voice"
 #endif
     };
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     if (Pc_LangMenuRowActive())
     {
         ENTRY_STRS[MainOptionsMenuEntry_AutoLoad] = "Language";
@@ -2830,13 +2993,13 @@ void Options_ExtraOptionsMenu_SelectionHighlightDraw(void) // 0x801E4450
     };
 
     // Set active selection highlight position references.
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     if (g_Options_SelectionHighlightTimer == 0 || g_PcOptions_HighlightSnap)
 #else
     if (g_Options_SelectionHighlightTimer == 0)
 #endif
     {
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         g_PcOptions_HighlightSnap = 0;
 #endif
         selectionHighlightFrom.vx = SELECTION_HIGHLIGHT_WIDTHS[g_ExtraOptionsMenu_PrevSelectedEntry] + (65536 + HIGHLIGHT_OFFSET_X); // TODO
@@ -2911,7 +3074,10 @@ void Options_MainOptionsMenu_SelectionHighlightDraw(void) // 0x801E472C
 
     const u8 SELECTION_HIGHLIGHT_WIDTHS[] = {
         59, 169, 174, 156, 104, 112, 75, 129, 112
-#ifdef SH_PC_PORT
+#ifdef SH_3DS_GAME
+        , 115
+#endif
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         , 75 /* Voice */
 #endif
     };
@@ -2933,13 +3099,13 @@ void Options_MainOptionsMenu_SelectionHighlightDraw(void) // 0x801E472C
     };
 
     // Set active selection highlight position references.
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     if (g_Options_SelectionHighlightTimer == 0 || g_PcOptions_HighlightSnap)
 #else
     if (g_Options_SelectionHighlightTimer == 0)
 #endif
     {
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         g_PcOptions_HighlightSnap = 0;
 #endif
         selectionHighlightFrom.vx = SELECTION_HIGHLIGHT_WIDTHS[g_MainOptionsMenu_PrevSelectedEntry] + (65536 + HIGHLIGHT_OFFSET_X); // TODO
@@ -3220,7 +3386,7 @@ void Options_MainOptionsMenu_ConfigDraw(void) // 0x801E4FFC
         { { 131, 62 }, { 123, 54 }, { 123, 70 } },
         { { 12,  78 }, { 20,  70 }, { 20,  86 } },
         { { 131, 78 }, { 123, 70 }, { 123, 86 } }
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         ,
         { { 12,  94 }, { 20,  86 }, { 20,  102 } }, /* PC: FMV/voice left  */
         { { 131, 94 }, { 123, 86 }, { 123, 102 } }  /* PC: FMV/voice right */
@@ -3238,7 +3404,7 @@ void Options_MainOptionsMenu_ConfigDraw(void) // 0x801E4FFC
         { { 132, 62 }, { 122, 52 }, { 122, 72 } },
         { { 11,  78 }, { 21,  68 }, { 21,  88 } },
         { { 132, 78 }, { 122, 68 }, { 122, 88 } }
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         ,
         { { 11,  94 }, { 21,  84 }, { 21,  104 } }, /* PC: FMV/voice left  */
         { { 132, 94 }, { 122, 84 }, { 122, 104 } }  /* PC: FMV/voice right */
@@ -3260,11 +3426,16 @@ void Options_MainOptionsMenu_ConfigDraw(void) // 0x801E4FFC
     Gfx_StringSetColor(StringColorId_White);
 
     // Draw left/right arrows for subset of options.
-    if (g_MainOptionsMenu_SelectedEntry >= 4 && g_MainOptionsMenu_SelectedEntry < MainOptionsMenuEntry_Count)
+    if (g_MainOptionsMenu_SelectedEntry >= 4 &&
+#ifdef SH_3DS_GAME
+        g_MainOptionsMenu_SelectedEntry <= MainOptionsMenuEntry_SfxVolume)
+#else
+        g_MainOptionsMenu_SelectedEntry < MainOptionsMenuEntry_Count)
+#endif
     {
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         /* The Language row's value names are far wider than the On/Off the
-         * arrow tables were sized for — pull its arrows outward so they
+         * arrow tables were sized for РІР‚вЂќ pull its arrows outward so they
          * flank every language name instead of overlapping it. */
         s32 langDx = (g_MainOptionsMenu_SelectedEntry == MainOptionsMenuEntry_AutoLoad &&
                       Pc_LangMenuRowActive()) ? Pc_LangSlotArrowSpread(Pc_LangSlotCurrent()) : 0;
@@ -3325,18 +3496,23 @@ void Options_MainOptionsMenu_ConfigDraw(void) // 0x801E4FFC
         switch (i)
         {
             case 0:
+#ifdef SH_3DS_GAME
+                Gfx_StringSetPosition(208, 120);
+                Gfx_StringDraw("N/A", 10);
+#else
                 strPosX = !g_GameWork.config.vibrationEnabled ? 214 : 216;
                 Gfx_StringSetPosition(strPosX, 120);
 
                 strIdx = !g_GameWork.config.vibrationEnabled;
                 Gfx_StringDraw(CONFIG_STRS[strIdx], 10);
+#endif
                 break;
 
             case 1:
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
                 if (Pc_LangMenuRowActive())
                 {
-                    /* The slot's own label and left edge — which languages the
+                    /* The slot's own label and left edge РІР‚вЂќ which languages the
                      * row offers is the region's business, not this screen's. */
                     int slot = Pc_LangSlotCurrent();
 
@@ -3355,7 +3531,7 @@ void Options_MainOptionsMenu_ConfigDraw(void) // 0x801E4FFC
                 break;
 
             case 2:
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
             {
                 /* Speaker layout name, right-aligned to the old label's edge
                  * (~6 px/glyph). Matches the launcher's audio_output values. */
@@ -3698,7 +3874,7 @@ void Options_ScreenPosMenu_ConfigDraw(void) // 0x801E5CBC
 // BRIGHTNESS OPTION SCREEN
 // ========================================
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
 /* The Brightness screen becomes a three-row image-adjust panel on PC:
  * Brightness / Contrast / Saturation, each driving a g_PcConfig float and the
  * matching live renderer global, saved to config on change. A procedural
@@ -3764,7 +3940,7 @@ static void Pc_BrightnessRowAdjust(s32 row, int dir)
 
 void Options_BrightnessMenu_Control(void) // 0x801E6018
 {
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     /* Show the procedural reference bar while this screen is up. Cleared in the
      * Leave state below. */
     { extern int g_cfg_calibBar; g_cfg_calibBar = 1; }
@@ -3786,7 +3962,7 @@ void Options_BrightnessMenu_Control(void) // 0x801E6018
             break;
 
         case BrightnessMenuState_2:
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
             /* Up/Down select a row (Brightness/Contrast/Saturation), Left/Right
              * adjust it. Mouse: wheel adjusts the selected row; hovering a row
              * band selects it; left-click the arrow columns adjusts; right-click
@@ -3815,7 +3991,7 @@ void Options_BrightnessMenu_Control(void) // 0x801E6018
 
                     /* Wheel adjusts the selected row; left of centre lowers, right
                      * raises it; right-click leaves. Kept geometry-free (no
-                     * per-row hit-test) — Up/Down selects the row. */
+                     * per-row hit-test) РІР‚вЂќ Up/Down selects the row. */
                     if (wheel != 0)
                         Pc_BrightnessRowAdjust(g_PcBrtRow, wheel);
                     else if (Pc_MouseCursor_LeftClicked())
@@ -3865,7 +4041,7 @@ void Options_BrightnessMenu_Control(void) // 0x801E6018
             break;
 
         case BrightnessMenuState_Leave:
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
             { extern int g_cfg_calibBar; g_cfg_calibBar = 0; }
 #endif
             // Switch to previous menu.
@@ -3899,14 +4075,14 @@ void Options_BrightnessMenu_Control(void) // 0x801E6018
     Options_BrightnessMenu_LinesDraw(g_GameWork.config.brightness);
     Options_BrightnessMenu_ArrowsDraw();
     Options_BrightnessMenu_ConfigDraw();
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     Pc_MouseCursor_Show();
 #endif
 }
 
 void Options_BrightnessMenu_ConfigDraw(void) // 0x801E6238
 {
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     /* Four rows. Brightness / Contrast / Saturation are the PC output stage,
      * shown as a percentage (100 = neutral) and read from the live renderer
      * globals so the text always matches what is applied. CLASSIC is the
@@ -3944,7 +4120,7 @@ void Options_BrightnessMenu_ConfigDraw(void) // 0x801E6238
         }
 
         /* Kept above the bottom reference bar (bar occupies ~the bottom 15%).
-         * Selection shown by gold vs white — no bracket glyph (the menu font
+         * Selection shown by gold vs white РІР‚вЂќ no bracket glyph (the menu font
          * renders '[' as a curly quote). */
         Gfx_StringSetColor(i == g_PcBrtRow ? StringColorId_Gold : StringColorId_White);
         Gfx_StringSetPosition(SCREEN_POSITION_X(22.0f), SCREEN_POSITION_Y(PC_BRT_ROW_Y0 + (float)i * 8.0f));
@@ -3963,7 +4139,7 @@ void Options_BrightnessMenu_ConfigDraw(void) // 0x801E6238
 
 void Options_BrightnessMenu_ArrowsDraw(void) // 0x801E628C
 {
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     /* The knobs must flank the SELECTED row's value, not sit at a fixed y=84
      * (which now lands on the reference bar as "ears"). ConfigDraw draws each
      * row at SCREEN_POSITION_Y(PC_BRT_ROW_Y0 + 8*row) in screen space; the arrow prims draw
@@ -4284,7 +4460,7 @@ void Options_ControllerMenu_Control(void) // 0x801E69BC
     e_InputAction                           actionIdx;
     static s_ControllerMenu_SelectedEntries selectedEntries;
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     /* PC: this screen is the native Controls screen (pc_controls_screen.c),
      * drawn in place of the PSX layout. It opens once per visit, and the screen
      * leaves the way EXIT does when it closes. The PSX actions pane
@@ -4336,10 +4512,10 @@ void Options_ControllerMenu_Control(void) // 0x801E69BC
     }
 #endif
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
     /* Mouse: hover selects in both panes; click confirms ONLY in the presets
      * pane (EXIT applies enter, TYPE rows apply the preset). In the actions
-     * pane hover-select is all we do — while that state is live,
+     * pane hover-select is all we do РІР‚вЂќ while that state is live,
      * Options_ControllerMenu_ConfigUpdate BINDS any clicked button to the
      * hovered action, so injected enter/cancel bits would rebind instead of
      * confirm. Rebinding stays a keyboard/pad press, as retail intends. */
@@ -4450,7 +4626,7 @@ void Options_ControllerMenu_Control(void) // 0x801E69BC
             // Set binding preset.
             if (g_Controller0->clickedBtnFlags & g_GameWorkPtr->config.controllerConfig.enter)
             {
-#ifndef SH_PC_PORT
+#if !defined(SH_PC_PORT) || defined(SH_3DS_PORT)
                 SD_Call(Sfx_MenuConfirm);
                 Settings_RestoreControlDefaults(g_GameWork.gameStateSteps[1] - 1);
 #endif
@@ -4470,7 +4646,7 @@ void Options_ControllerMenu_Control(void) // 0x801E69BC
                 // Move selection cursor up/down.
                 if (g_Controller0->pulsedGuiBtnFlags & ControllerFlag_LStickUp)
                 {
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
                     g_GameWork.gameStateSteps[1] = (g_GameWork.gameStateSteps[1] + (CONTROLLER_MENU_ROW_COUNT - 1)) % CONTROLLER_MENU_ROW_COUNT;
 #else
                     g_GameWork.gameStateSteps[1] = (g_GameWork.gameStateSteps[1] - 1) & 3;
@@ -4479,7 +4655,7 @@ void Options_ControllerMenu_Control(void) // 0x801E69BC
                 }
                 else if (g_Controller0->pulsedGuiBtnFlags & ControllerFlag_LStickDown)
                 {
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
                     g_GameWork.gameStateSteps[1] = (g_GameWork.gameStateSteps[1] + 1) % CONTROLLER_MENU_ROW_COUNT;
 #else
                     g_GameWork.gameStateSteps[1] = (g_GameWork.gameStateSteps[1] + 1) & 3;
@@ -4707,7 +4883,11 @@ void Options_ControllerMenu_EntriesDraw(bool isOnRightPane, s32 presetsEntryIdx,
     u16*     contConfig;
     DR_MODE* drMode;
     POLY_G4* poly;
+#ifdef SH_3DS_PORT
+    GsOT_TAG* ot;
+#else
     GsOT*    ot;
+#endif
 
     /** @brief Draw modes for textured entry selection highlights in the controller config menu.
      * 0: Left presets pane.
@@ -4716,7 +4896,11 @@ void Options_ControllerMenu_EntriesDraw(bool isOnRightPane, s32 presetsEntryIdx,
     static DR_MODE SELECTION_HIGHLIGHT_DRAW_MODES[2] = {
         {
 #ifdef SH_PC_PORT
+#ifdef SH_3DS_PORT
+            .len  = 2,
+#else
             .len  = 3,
+#endif
 #else
             .tag  = 0x03000000,
 #endif
@@ -4724,7 +4908,11 @@ void Options_ControllerMenu_EntriesDraw(bool isOnRightPane, s32 presetsEntryIdx,
         },
         {
 #ifdef SH_PC_PORT
+#ifdef SH_3DS_PORT
+            .len  = 2,
+#else
             .len  = 3,
+#endif
 #else
             .tag  = 0x03000000,
 #endif
@@ -4770,7 +4958,7 @@ void Options_ControllerMenu_EntriesDraw(bool isOnRightPane, s32 presetsEntryIdx,
     /** @brief Controller menu entry strings for the presets pane on the left. */
     static const char* CONTROLLER_MENU_PRESETS_PANE_ENTRY_STRINGS[] = {
         "EXIT",
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         "USER",
 #else
         "TYPE_1",
@@ -4841,7 +5029,7 @@ void Options_ControllerMenu_EntriesDraw(bool isOnRightPane, s32 presetsEntryIdx,
             highlightY0 = strYPos - 113;
         }
 
-#ifdef SH_PC_PORT
+#if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         /* Status column: what the launcher actually bound this action to. The
          * screen is read-only now, so it reports rather than edits. Only the
          * lowest set bit is shown -- an action mapped to several PSX buttons
@@ -4897,6 +5085,25 @@ void Options_ControllerMenu_EntriesDraw(bool isOnRightPane, s32 presetsEntryIdx,
 
 void Options_ControllerMenu_ButtonIconsDraw(s32 baseX, s32 baseY, u16 config) // 0x801E716C
 {
+#ifdef SH_3DS_GAME
+    static const struct {u16 bit;const char *name;} names[]={
+        {ControllerFlag_Select,"SELECT"},{ControllerFlag_Start,"START"},
+        {ControllerFlag_L2,"ZL"},{ControllerFlag_R2,"ZR"},
+        {ControllerFlag_L1,"L"},{ControllerFlag_R1,"R"},
+        {ControllerFlag_Triangle,"X"},{ControllerFlag_Circle,"A"},
+        {ControllerFlag_Cross,"B"},{ControllerFlag_Square,"Y"}
+    };
+    char text[32];unsigned n=0;
+    for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++)if(config & names[i].bit) {
+        const char *s=names[i].name;
+        if(n && n+1<sizeof(text))text[n++]=' ';
+        while(*s && n+1<sizeof(text))text[n++]=*s++;
+    }
+    text[n]=0;
+    Text_Debug_PositionSet(baseX+160,baseY+112);
+    Text_Debug_Draw(text);
+    return;
+#endif
     #define ICON_SIZE_X   12
     #define ICON_SIZE_Y   12
     #define ICON_OFFSET_X 14
@@ -4907,7 +5114,11 @@ void Options_ControllerMenu_ButtonIconsDraw(s32 baseX, s32 baseY, u16 config) //
     u32            clutY;
     s32            temp;
     s32            v0;
+#ifdef SH_3DS_PORT
+    GsOT_TAG*      ot;
+#else
     GsOT*          ot;
+#endif
     SPRT*          prim;
     DR_TPAGE*      tpage;
     PACKET*        packet;

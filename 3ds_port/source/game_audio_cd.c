@@ -1,3 +1,4 @@
+#include "game_disc_path.h"
 /* Original audio task loader, with an independent read-only disc cursor. */
 #include "game.h"
 #include "game3ds.h"
@@ -18,7 +19,7 @@ extern s_AudioItemData *g_Sd_VabTargetLoad, *g_Sd_KdtTargetLoad;
 static void ensure_open(void)
 {
     if(opened)return;
-    int status=PsxDisc_Open(&disc,"sdmc:/3ds/silenthill/sh1.bin","sdmc:/3ds/silenthill/sh1.cue");
+    int status=PsxDisc_Open(&disc,game_disc_bin(),game_disc_cue());
     if(status)game3ds_halt(481,"audio disc open",(uint32_t)status);
     opened=1;
 }
@@ -59,6 +60,7 @@ int AudioCdRead(int sectors,u_long *buffer,int mode)
     for(unsigned i=0;i<127;i++) {
         const s_AudioItemData *a=&g_AudioData[i];
         if(a!=g_Sd_VabTargetLoad && a!=g_Sd_KdtTargetLoad)continue;
+        if (!a->fileOffset_8) continue;
         uint32_t end=a->fileOffset_8+((uint32_t)a->fileSize_4+2047)/2048;
         if(cursor>=a->fileOffset_8 && cursor<end && (uint32_t)sectors<=end-cursor)allowed=1;
     }

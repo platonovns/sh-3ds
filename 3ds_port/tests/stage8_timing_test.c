@@ -3,6 +3,26 @@
 #include <stdio.h>
 int main(void)
 {
+    // Sweep every possible phase of the Q12 clock within a display tick.
+    // 60 units per Q12 tick, 4096 per display tick. The work always
+    // starts from the previous wakeup in the stable case.
+    for(unsigned phase=0;phase<4096;phase++) {
+        const uint32_t anchor=0xffffffc0u;
+        for(unsigned work=0;work<136;work++) {
+            uint32_t now=anchor+work;
+            unsigned waits=0;
+            while(old_pair_wait(now-anchor,waits)) {
+                unsigned next=((now-anchor)*60+phase)/4096+1;
+                now=anchor+(next*4096-phase+59)/60;
+                ++waits;
+            }
+            // An unaligned startup can finish early but is bounded.
+            assert(waits && waits<=3 && now-anchor>=102 && now-anchor<=205);
+            if(!phase)assert(now-anchor==137);
+        }
+    }
+    assert(!old_pair_wait(136,0) && !old_pair_wait(4096,0));
+    assert(old_pair_wait(69,2) && !old_pair_wait(0,3) && !old_pair_wait(102,1) && old_pair_wait(101,1));
     const unsigned rates[]={15,24,30,45,60};
     for(unsigned rate=0;rate<sizeof(rates)/sizeof(rates[0]);rate++) {
         unsigned hz=rates[rate];

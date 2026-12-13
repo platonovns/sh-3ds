@@ -335,19 +335,33 @@ void vwMatrixToAngleYXZ(SVECTOR* ang, const MATRIX* mat) // 0x800495D4
     }
 }
 
+#ifdef SH_3DS_GAME
+#include "old_bone_matrix.h"
+#endif
+
 void Vw_MultiplyAndTransformMatrix(MATRIX* transformMat, MATRIX* inMat, MATRIX* outMat) // 0x800496AC
 {
     gte_SetRotMatrix(transformMat);
     gte_SetTransMatrix(transformMat);
-    gte_ldclmv(inMat);
-    gte_rtir();
-    gte_stclmv(outMat);
-    gte_ldclmv((MATRIX*)(inMat->m[0] + 1));
-    gte_rtir();
-    gte_stclmv((MATRIX*)(outMat->m[0] + 1));
-    gte_ldclmv((MATRIX*)(inMat->m[0] + 2));
-    gte_rtir();
-    gte_stclmv((MATRIX*)(outMat->m[0] + 2));
+#ifdef SH_3DS_GAME
+    extern int old_geometry;
+    if (old_geometry && outMat != inMat && outMat != transformMat)
+    {
+        old_bone_rotation(transformMat, inMat, outMat);
+    }
+    else
+#endif
+    {
+        gte_ldclmv(inMat);
+        gte_rtir();
+        gte_stclmv(outMat);
+        gte_ldclmv((MATRIX*)(inMat->m[0] + 1));
+        gte_rtir();
+        gte_stclmv((MATRIX*)(outMat->m[0] + 1));
+        gte_ldclmv((MATRIX*)(inMat->m[0] + 2));
+        gte_rtir();
+        gte_stclmv((MATRIX*)(outMat->m[0] + 2));
+    }
     gte_ldlvl((VECTOR*)inMat->t);
     gte_rtirtr();
     gte_stlvnl((VECTOR*)outMat->t);

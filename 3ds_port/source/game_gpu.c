@@ -5,13 +5,18 @@
 #include "game_controls.h"
 #include "game_profile.h"
 #include "game_render_budget.h"
+#include "stereo_depth.h"
+#include "text_options.h"
+#include <stdlib.h>
 #include "game_screen.h"
 #include "game_display.h"
 #include "game_lower_policy.h"
 #include "game_feedback.h"
 #include "game_feedback_cadence.h"
+#include "old_feedback.h"
 #include "bodyprog/bodyprog.h"
 #include "render_3ds.h"
+#include "room_native.h"
 #include "bodyprog/player.h"
 #include "bodyprog/screen/screen_data.h"
 #include "bodyprog/screen/screen_draw.h"
@@ -21,6 +26,60 @@
 #include <psyq/libetc.h>
 #include <string.h>
 
+// Per-update side table leaves the 8-byte packet ABI and both OT arenas
+// intact. Generation stamps avoid a full clear on every stereo frame.
+typedef struct {
+    const void *packet;
+    uint32_t generation;
+    uint16_t z[4];
+} StereoPacket;
+static StereoPacket *depth_table;
+static unsigned depth_generation;
+float stereo_strength;
+float stereo_screen=192.f;
+int stereo_loading;
+
+static StereoPacket *stereo_slot(const void *packet)
+{
+    unsigned h=((uintptr_t)packet*2654435761u)>>19;
+    for(unsigned n=0;n<8192;n++,h=(h+1)&8191) {
+        StereoPacket *slot=depth_table+h;
+        if(slot->generation!=depth_generation || slot->packet==packet)return slot;
+    }
+    return NULL;
+}
+void stereo_record(const void *packet,unsigned a,unsigned b,unsigned c,unsigned d)
+{
+    StereoPacket *slot=stereo_slot(packet);
+    if(slot)*slot=(StereoPacket){packet,depth_generation,{a,b,c,d}};
+}
+static const uint16_t *stereo_lookup(const void *packet)
+{
+    StereoPacket *slot=stereo_slot(packet);
+    return slot && slot->generation==depth_generation?slot->z:NULL;
+}
+static void stereo_update(int enabled)
+{
+    extern _Bool game3ds_is_new;
+    if(!game3ds_is_new)return;
+    stereo_strength=render3ds_stereo_request(enabled);
+    if(!stereo_strength)return;
+    if(!depth_table)depth_table=calloc(8192,sizeof(*depth_table));
+    if(!depth_table){stereo_strength=render3ds_stereo_request(false);return;}
+    if(!++depth_generation) {
+        memset(depth_table,0,8192*sizeof(*depth_table));
+        depth_generation=1;
+    }
+}
+// Only the animated player loading screen has a live camera and mesh.
+void stereo_loading_actor(unsigned focal)
+{
+    if(!stereo_strength)stereo_update(1);
+    if(stereo_strength) {
+        stereo_loading=1;
+        stereo_screen=focal;
+    }
+}
 extern PsxVram *game3ds_canonical;
 extern void Game3ds_Observe(void);
 extern char __exidx_end, __bss_end__;
@@ -54,7 +113,25 @@ void Game3ds_Background2D(void) {background_2d=1;}
 static RECT16 last_frame;
 static int frame_valid;
 static unsigned update_state;
+/* Mono decorations need only glyph identities, never a stereo depth table.
+ * Epochs avoid clearing the set on ordinary updates. */
+static struct {const void *p; unsigned epoch;} mono_glyphs[1024];
+static unsigned glyph_epoch;
+static unsigned mono_slot(const void *p)
+{
+    unsigned h=((uintptr_t)p*2654435761u)>>22;
+    for(unsigned n=0;n<1024;n++,h=(h+1)&1023)
+        if(mono_glyphs[h].epoch!=glyph_epoch || mono_glyphs[h].p==p)return h;
+    return 1024;
+}
+void game_text_mark_mono(const void *p)
+{
+    if(update_state!=GameState_InGame)return;
+    unsigned h=mono_slot(p);
+    if(h<1024){mono_glyphs[h].p=p;mono_glyphs[h].epoch=glyph_epoch;}
+}
 static int frame_captured;
+static unsigned old_page_publish;
 static unsigned feedback_world;
 static unsigned feedback_ready;
 static unsigned feedback_origin_y;
@@ -126,6 +203,7 @@ void Game3ds_BeginUpdate(uint32_t state)
      * can select the NEXT game state while still producing the current frame. */
     if(state==GameState_InGame && update_state==state) integration_overlap_begin_update();
     else game3ds_gpu_sync();
+    if(!old_room_feedback || state!=GameState_InGame)old_feedback_flush();
     feedback_world=0;
     feedback_ready=0;
     background_2d=0;
@@ -133,11 +211,17 @@ void Game3ds_BeginUpdate(uint32_t state)
      * gameplay uploads. A fresh capture re-arms the short observation window. */
     if(feedback_trace_active && frame_token-feedback_trace_active>2)feedback_trace_active=0;
     if(state==GameState_LoadStatusScreen && update_state!=state)game3ds_status_begin();
+    if(state!=GameState_OptionScreen)game_text_preview=0;
+    game_text_context=(state==GameState_InGame && (g_SysWork.sysFlags&SysFlag_CutsceneActive))?1:0;
+    if(!++glyph_epoch){memset(mono_glyphs,0,sizeof(mono_glyphs));glyph_epoch=1;}
+    stereo_loading=0;
+    stereo_update(state==GameState_InGame);
     update_state=state;
     game3ds_gpu_begin_draw();
 }
 void Game3ds_FeedbackInvalidate(uint32_t x,uint32_t y,uint32_t w,uint32_t h)
 {
+    if(!old_page_publish)old_feedback_touch(x,y,w,h);
 #if defined(SH_STAGE11A_LIFETIME)
     lt_feedback_invalidations++;lt_feedback_ready_at_write+=feedback_ready!=0;
 #endif
@@ -165,11 +249,13 @@ void game3ds_gpu_clip(int *l,int *t,int *r,int *b)
 void game3ds_gpu_frame_complete(void) {last_plan=plan;last_frame=(RECT16){0,draw_origin_y,width,height};frame_valid=1;frame_captured=0;}
 static void frame_plan(void)
 {
-    int bottom=update_state==GameState_InventoryScreen || update_state==GameState_PaperMapScreen;
+    int bottom=update_state==GameState_InventoryScreen || update_state==GameState_PaperMapScreen ||
+        update_state==GameState_OptionScreen;
     int world=game_display_world(update_state==GameState_InGame || update_state==GameState_MapEvent,
         feedback_world,background_2d,(g_SysWork.sysFlags&SysFlag_CutsceneActive)!=0);
     plan=game_display_plan(width,height,world,bottom);
-    render3ds_ambient_enable(height>240 || !world);
+    extern _Bool game3ds_is_new;
+    render3ds_ambient_enable(height>240 || !world,game3ds_is_new && update_state==GameState_MainMenu);
     /* The loading handler intentionally draws framebuffer feedback while it
      * prepares Status. Neither LCD should expose that intermediate canvas. */
     if(update_state==GameState_LoadStatusScreen)plan.display=2;
@@ -269,12 +355,29 @@ static void vertex(float *v, int x, int y, int u, int texv, unsigned r, unsigned
     float scale = textured ? 128.0f : 255.0f;
     v[5] = r / scale; v[6] = g / scale; v[7] = b / scale; v[8] = 1;
 }
+extern _Bool game3ds_is_new;
+#include "old_polygon.inc"
 static void packet(const P_TAG *p)
 {
     unsigned len = getlen(p);
     if (!len) return;
     unsigned code = p->code, kind = code & 0xfc, blend = (code & 2) ? 1 + ((page >> 5) & 3) : 0;
     const uint32_t *words = (const uint32_t*)((const unsigned char*)p + sizeof(OT_TAG));
+    if(len==2 && code==0xfa) {
+        page=words[1]>>16;
+        room_stage(words[0]&65535,page,words[1]&65535);
+        return;
+    }
+    if((code&0xe0)==0x20 && !offscreen_active) {
+        if((((room_flags&1) && update_state==GameState_InGame) || stereo_strength) && !plan.display && height<=240) {
+            old_polygon(words,code,len,0,stereo_strength?stereo_lookup(p):NULL);
+            return;
+        }
+        if(!game3ds_is_new && update_state==GameState_InventoryScreen && plan.display==1 && height>240) {
+            old_polygon(words,code,len,1,NULL);
+            return;
+        }
+    }
     if (code >= 0xe1 && code <= 0xe6) {
         unsigned area_changed=0;
         for (unsigned i = 0; i < len; i++) {
@@ -361,6 +464,13 @@ static void packet(const P_TAG *p)
         vertex(q[1], x+w, y, u+w, v, p->pad0, p->pad1, p->pad2, textured);
         vertex(q[2], x, y+h, u, v+h, p->pad0, p->pad1, p->pad2, textured);
         vertex(q[3], x+w, y+h, u+w, v+h, p->pad0, p->pad1, p->pad2, textured);
+        if(stereo_strength && kind==0x64 && !offscreen_active && !plan.display && height<=240) {
+            const uint16_t *sz=stereo_lookup(p);
+            if(sz && sz[0]==STEREO_TEXT_PLANE) {
+                float alpha=blend==1?.5f:blend==4?.25f:1.f;
+                for(unsigned i=0;i<4;i++)q[i][8]=STEREO_TEXT_PLANE+alpha*.5f;
+            }
+        }
         /* A framebuffer texture represents the WHOLE native view, resolved to
          * the reserved PSX display page. Expand only feedback, never authored
          * 2D artwork. Capture and replay use inverse coordinate transforms. */
@@ -384,7 +494,7 @@ static void packet(const P_TAG *p)
             int left=tx==(unsigned)completed_target.x?-(int)margin:0;
             int right=tx+w==(unsigned)(completed_target.x+completed_target.w)?(int)margin:0;
             for(unsigned i=0;i<4;i++)game_feedback_target_vertex(q[i],page,completed_target.x,completed_target.y,margin,(i&1)?right:left);
-            feedback_draw=GAME_FEEDBACK_PAGE;
+            feedback_draw=GAME_FEEDBACK_PAGE|GAME_FEEDBACK_TARGET;
             feedback=1;
         } else if(feedback && plan.width>width)for(unsigned i=0;i<4;i++) {
             q[i][0]=(q[i][0]-plan.x-.5f)*plan.width/width+.5f;
@@ -526,19 +636,118 @@ void DrawPrim(void *p)
         game3ds_halt(427, "DrawPrim extent", (uintptr_t)p);
     packet(p);
 }
+// Render the whole subtitle outline before its original ink. A left or
+// upper neighbour must never paint over an adjacent tightly kerned letter.
+// Only look through the DR_TPAGE + SPRT sequences used by the stereo font.
+extern _Bool game3ds_outline_space(unsigned glyphs);
+static int caption_sprt(const P_TAG *p)
+{
+    /* Font palettes differ between USA, PAL accents and the SJIS atlas.
+     * The producer stamp identifies text independently of CLUT placement. */
+    if(getlen(p)!=4 || p->code!=0x64)return 0;
+    if(!stereo_strength) {
+        unsigned h=mono_slot(p);
+        return h<1024 && mono_glyphs[h].epoch==glyph_epoch && mono_glyphs[h].p==p;
+    }
+    const uint16_t *sz=stereo_lookup(p);
+    return sz && sz[0]==STEREO_TEXT_PLANE;
+}
+static void caption_box(int x,int y,int w,int h,unsigned color,unsigned blend)
+{
+    float q[6][9];
+    const unsigned order[6]={0,1,2,1,3,2};
+    for(unsigned j=0;j<6;j++){
+        vertex(q[j],x+((order[j]&1)?w:0),y+((order[j]&2)?h:0),0,0,color,color,color,0);
+        if(stereo_strength)q[j][8]=STEREO_TEXT_PLANE+(blend?.25f:.5f);
+    }
+    game3ds_gpu_rect(&q[0][0],6,0,0,0,blend);
+}
+static unsigned caption_outline(P_TAG *p,const TextOptions *style)
+{
+    struct {const SPRT *s;unsigned page;} run[128];
+    unsigned n=0,atlas=page;
+    do {
+        run[n].s=(const SPRT*)p;
+        run[n++].page=atlas;
+        p=nextPrim(p);
+        if(!readable(p,sizeof(OT_TAG)+4) || getlen(p)!=1 || p->code!=0xe1)break;
+        atlas=*(const uint32_t*)((const uint8_t*)p+sizeof(OT_TAG))&511;
+        p=nextPrim(p);
+    } while(n<128 && readable(p,sizeof(SPRT)) && caption_sprt(p));
+    if(!game3ds_outline_space(n))return n;
+    if(style->frame){
+        int l=2048,t=2048,r=-2048,b=-2048;
+        for(unsigned i=0;i<n;i++) {
+            const SPRT *s=run[i].s;
+            int x=game_screen_signed11(s->x0),y=game_screen_signed11(s->y0);
+            if(x<l)l=x;
+            if(y<t)t=y;
+            if(x+s->w>r)r=x+s->w;
+            if(y+s->h>b)b=y+s->h;
+        }
+        int x=l-6,y=t-4,w=r-l+12,h=b-t+8;
+        caption_box(x,y,w,h,0,1);
+        if(style->frame==2) {
+            caption_box(x,y,w,1,124,0);
+            caption_box(x,y+h-1,w,1,124,0);
+            caption_box(x,y,1,h,124,0);
+            caption_box(x+w-1,y,1,h,124,0);
+        }
+    }
+    if(!style->outline)return n;
+    unsigned ink=text_ink(style->outline);
+    static const int offsets[4][2]={{-1,0},{1,0},{0,-1},{0,1}};
+    static const unsigned order[6]={0,1,2,1,3,2};
+    for(unsigned i=0;i<n;i++) {
+        const SPRT *s=run[i].s;
+        int x=game_screen_signed11(s->x0),y=game_screen_signed11(s->y0);
+        float q[6][9];
+        for(unsigned j=0;j<6;j++) {
+            int dx=(order[j]&1)?s->w:0,dy=(order[j]&2)?s->h:0;
+            vertex(q[j],x+dx,y+dy,s->u0+dx,s->v0+dy,ink,ink,ink,1);
+            if(stereo_strength)q[j][8]=STEREO_TEXT_PLANE+.5f;
+        }
+        for(unsigned k=0;k<4;k++) {
+            for(unsigned j=0;j<6;j++)for(unsigned axis=0;axis<2;axis++)
+                q[j][axis]+=offsets[k][axis]-(k?offsets[k-1][axis]:0);
+            game3ds_gpu_rect(&q[0][0],6,run[i].page,s->clut,1,0);
+        }
+    }
+    return n;
+}
+extern void game_audio_draw_window(unsigned active);
 void DrawOTag(u_long *first)
 {
+    game_audio_draw_window(1);
     frame_plan();
     uint64_t profile=game_prof_begin();
     uint64_t start=game3ds_ticks();
+    unsigned outlined=0;
+    const TextOptions *style=&game_text[game_text_context];
+    int decorate=update_state==GameState_InGame && (style->outline || style->frame);
     P_TAG *p = (P_TAG*)first;
     for (unsigned hops = 0; hops < 8192; hops++) {
         if ((void*)p == &prim_terminator) {
+            game_audio_draw_window(0);
             game_prof_end(GP_PRIMITIVE,profile);
             game3ds_primitive_ticks(game3ds_ticks()-start); return;
         }
         if (!readable(p, sizeof(OT_TAG))) game3ds_halt(427, "OT pointer", (uintptr_t)p);
-        DrawPrim(p);
+        // Empty OT links need no decoder. Native references also bypass
+        // the general PS1 packet switch but still update the live tpage.
+        unsigned len=getlen(p);
+        if(len) {
+            if(!readable(p,sizeof(OT_TAG)+len*4u))game3ds_halt(427,"OT extent",(uintptr_t)p);
+            if(decorate && !offscreen_active && !plan.display && height<=240 && caption_sprt(p)) {
+                if(!outlined)outlined=caption_outline(p,style);
+                --outlined;
+            }
+            if(len==2 && p->code==0xfa) {
+                const uint32_t *w=(const uint32_t*)((const unsigned char*)p+sizeof(OT_TAG));
+                page=w[1]>>16;
+                room_stage(w[0]&65535,page,w[1]&65535);
+            } else packet(p);
+        }
         p = nextPrim(p);
     }
     game3ds_halt(428, "OT cycle/budget", 8192);
@@ -568,6 +777,9 @@ void Game3ds_PadPoll(void)
 {
     Game3ds_Observe();
     unsigned keys = game3ds_read_pad();
+    const s_ControllerConfig *layout=&g_GameWork.config.controllerConfig;
+    keys=game_pad_profile(keys,game3ds_is_new,
+                          layout->aim==ControllerFlag_R2 && layout->stepRight==ControllerFlag_R1);
     int cx=0,cy=0,rx=0,ry=0;
     game3ds_read_analog(&cx,&cy,&rx,&ry);
     Game3ds_InputSample(keys,cx,cy,rx,ry);
@@ -678,6 +890,7 @@ int ClearImage(RECT16 *r, u_char red, u_char green, u_char blue)
     PsxRect rect = {r->x,r->y,r->w,r->h};
     if (!psx_vram_rect_valid(rect)) game3ds_halt(431, "ClearImage bounds", 0);
     game3ds_gpu_sync();
+    old_feedback_touch(rect.x,rect.y,rect.w,rect.h);
     uint16_t color = (red>>3) | ((green>>3)<<5) | ((blue>>3)<<10);
     for (unsigned y=0; y<rect.h; y++) for(unsigned x=0; x<rect.w; x++)
         game3ds_canonical->words[(rect.y+y)*1024+rect.x+x]=color;
@@ -693,6 +906,7 @@ void game3ds_vram_textured_rect(unsigned x,unsigned y,unsigned w,unsigned h,unsi
     unsigned mode=(page>>7)&3,px=(page&15)*64,py=(page&16)*16,cx=(clut&63)*16,cy=(clut>>6)&511,abr=(page>>5)&3;
     if(!w || !h || x>=1024 || y>=512 || w>1024-x || h>512-y || mode>2)game3ds_halt(462,"VRAM raster bounds",0);
     game3ds_gpu_dirty_rect(x,y,w,h);
+    old_feedback_texture(page,clut);
     for(unsigned j=0;j<h;j++)for(unsigned i=0;i<w;i++) {
         unsigned u=(u0+i)&255,v=(v0+j)&255;
         uint16_t word=game3ds_canonical->words[((py+v)&511)*1024+((px+(u>>(2-mode)))&1023)];
@@ -712,13 +926,18 @@ void game3ds_vram_textured_rect(unsigned x,unsigned y,unsigned w,unsigned h,unsi
     }
     game3ds_canonical->generation++;
 }
-static void capture_frame(void)
+static int capture_frame_impl(int feedback)
 {
-    if(!frame_valid || frame_captured)return;
+    if(!frame_valid || frame_captured)return 0;
     game3ds_gpu_sync();
     int wide=last_plan.width>last_frame.w;
     int folded=last_plan.display==1 && last_frame.h>240;
-    if(!game3ds_gpu_resolve(wide?0:last_plan.x,wide?0:last_plan.y,
+    int shared=feedback && old_fast_resolve && wide && last_plan.width<=400 &&
+               last_plan.height<=240 && last_frame.w>0 && last_frame.h>0;
+    if(shared)
+        game3ds_feedback_page(last_plan.width,last_plan.height,
+            game3ds_canonical->words+last_frame.y*1024+last_frame.x,last_frame.w,last_frame.h,0);
+    else if(!game3ds_gpu_resolve(wide?0:last_plan.x,wide?0:last_plan.y,
             wide?last_plan.width:(unsigned)last_frame.w,wide?last_plan.height:
                 folded?(unsigned)last_frame.h/2:(unsigned)last_frame.h,
             last_frame.w,last_frame.h,
@@ -727,19 +946,28 @@ static void capture_frame(void)
     game3ds_canonical->generation++;
     frame_captured=1;
     game3ds_gpu_dirty_rect(last_frame.x,last_frame.y,last_frame.w,last_frame.h);
+    return shared;
 }
+static void capture_frame(void) { (void)capture_frame_impl(0); }
+#include "old_feedback_ops.inc"
 int StoreImage(RECT16 *r,u_long *out)
 {
     if(!r || !out || !psx_vram_rect_valid((PsxRect){r->x,r->y,r->w,r->h}))game3ds_halt(443,"StoreImage bounds",0);
-    capture_frame();
+    if(old_room_feedback && (r->x==784 || r->x==792) && r->y==112 && r->w==2 && r->h==1)
+        old_capture_seed();
+    else capture_frame();
+    old_feedback_touch(r->x,r->y,r->w,r->h);
     return psx_vram_store(game3ds_canonical,(PsxRect){r->x,r->y,r->w,r->h},out,(unsigned)r->w*r->h*2);
 }
 /* Both SDK entry points complete through the same native GPU fence. */
 int StoreImage2(RECT16 *r,u_long *out) {return StoreImage(r,out);}
 void Game3ds_FramebufferCapture(void)
 {
+    old_feedback_flush();
     feedback_trace_active=frame_token?frame_token:1;trace_feedback(1,0,NULL,0);
-    capture_frame();
+    int need_native=frame_valid && height<=240 && last_frame.h<=240 && last_plan.display==0 &&
+                    last_frame.w==(int)width && last_plan.width<=400;
+    int shared=capture_frame_impl(need_native);
     /* A feedback frame inherits the captured display's framing. Loading and
      * death handlers keep replaying the original framebuffer in non-world
      * game states. Classifying those frames as 2D shrank 400 -> 320 on the
@@ -747,8 +975,7 @@ void Game3ds_FramebufferCapture(void)
      * Only an actual progressive top-screen capture can carry this flag. */
     if(frame_valid && height<=240 && last_frame.h<=240 && last_plan.display==0)
         feedback_world=last_plan.width>(unsigned)last_frame.w;
-    if(frame_valid && height<=240 && last_frame.h<=240 && last_plan.display==0 &&
-            last_frame.w==(int)width && last_plan.width<=400) {
+    if(need_native && !shared) {
         game3ds_feedback_capture(last_plan.width,last_plan.height);
     }
     /* Retail feedback reads the currently selected draw page (the older of
@@ -769,7 +996,20 @@ void Game3ds_FramebufferCapture(void)
 int MoveImage(RECT16 *r,int x,int y)
 {
     if(!r)game3ds_halt(443,"MoveImage null",0);
-    capture_frame();game3ds_gpu_dirty_rect(x,y,r->w,r->h);
+    if(old_room_feedback && (x==784 || x==792) && y==112 && r->w==8 && r->h==8) {
+        old_capture_seed();
+        old_feedback_crop(r->x,r->y,8,8);
+    } else {
+        capture_frame();
+        old_feedback_touch(r->x,r->y,r->w,r->h);
+    }
+    unsigned joined=0;
+    if(old_room_feedback && frame_captured && (x==784 || x==792) && y==112 &&
+       r->w==8 && r->h==8 && !offscreen_active) {
+        joined=game3ds_flare_write(x);
+        old_feedback_barrier(joined);
+    }
+    if(!joined)game3ds_gpu_dirty_rect(x,y,r->w,r->h);
     int result=psx_vram_move(game3ds_canonical,(PsxRect){r->x,r->y,r->w,r->h},x,y);
     if(result)game3ds_halt(443,"MoveImage bounds",result);return result;
 }

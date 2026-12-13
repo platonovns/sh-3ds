@@ -2,6 +2,38 @@
 #include "game_xa.h"
 #include "PsyX_XAStream.h"
 #include <cassert>
+#ifdef OLD_XA_TEST
+#include "old_xa.h"
+#include <cmath>
+#include <initializer_list>
+static void old_xa_quality()
+{
+    OldXaBlock block;
+    auto stream=PsyX_XAStream_Create();
+    for(unsigned freq : {300u,1000u,3000u,6000u,8000u,12000u,14000u}) {
+        block.reset();PsyX_XAStream_Reset(stream);
+        double energy=0,error=0;
+        for(int n=0;n<6;n++) {
+            for(int i=0;i<2016;i++) {
+                double phi=6.283185307179586*freq*(i+n*2016)/37800;
+                block.input()[i*2]=int16_t(20000*sin(phi));
+                block.input()[i*2+1]=int16_t(13000*cos(phi));
+            }
+            int16_t ref[4704],out[4704];
+            assert(PsyX_XAStream_Push(stream,block.input(),2016,37800,2));
+            assert(PsyX_XAStream_Pop44100Stereo(stream,ref,2352)==2352);
+            assert(block.convert(out)==2352);
+            for(unsigned i=n?0:80;i<4704;i++) {
+                double diff=double(ref[i])-out[i];
+                energy+=double(ref[i])*ref[i];error+=diff*diff;
+            }
+        }
+        printf("Old XA %u Hz relative RMS error %.4f\n",freq,sqrt(error/energy));
+        assert(error<0.000625*energy);
+    }
+    PsyX_XAStream_Destroy(stream);
+}
+#endif
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -37,6 +69,9 @@ static uint64_t play(const Item &a,unsigned game_fps)
 }
 int main(int argc,char **argv)
 {
+#ifdef OLD_XA_TEST
+    old_xa_quality();
+#endif
     assert(argc==2);
     FILE *f=fopen(argv[1],"r");assert(f);
     std::vector<Item> items;Item a;
@@ -69,6 +104,11 @@ int main(int argc,char **argv)
         assert(PsyX_XAStream_Push(stream,decoded,2016,37800,2));
         assert(PsyX_XAStream_Pop44100Stereo(stream,reference,2352)==2352);
         PsyX_XAStream_Destroy(stream);
+#ifdef OLD_XA_TEST
+        OldXaBlock block;block.reset();
+        memcpy(block.input(),decoded,sizeof(decoded));
+        assert(block.convert(reference)==2352);
+#endif
         unsigned negative=0,positive=0;
         for(auto v:reference){negative+=v<0;positive+=v>0;}
         assert(negative && positive);

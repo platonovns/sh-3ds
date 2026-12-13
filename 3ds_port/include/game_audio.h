@@ -8,6 +8,12 @@ extern "C" {
 int32_t game_audio_init(void);
 int32_t game_audio_output_ready(void);
 void game_audio_shutdown(void);
+void game_audio_draw_window(unsigned active);
+void game_audio_share(unsigned on);
+void game_audio_share_stats(unsigned data[8]);
+void game_audio_share_report(FILE *out);
+void game_audio_test_mode(unsigned mode);
+void game_spu_bypass(unsigned off);
 void game_audio_pause(uint32_t paused);
 uint32_t game_audio_lifecycle_paused(void);
 void game_audio_lock(void);

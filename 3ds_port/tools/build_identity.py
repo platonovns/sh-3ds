@@ -14,12 +14,13 @@ paths += [port.parent / 'src/main/main.c']
 paths += [p for directory in ('src/maps/map0_s00', 'src/maps/map0_s01', 'src/maps/map0_s02', 'src/maps/map1_s00', 'src/maps/map2_s00', 'src/maps/characters', 'include/maps')
           for p in (port.parent / directory).rglob('*') if p.is_file()]
 paths += [port.parent / 'src/maps' / n for n in ('particle.c', 'particle_glass.c', 'chara_util.c')]
-paths += [port.parent / 'pc_port/src' / n for n in ('math_impl.c', 'psx_memory.c')]
+paths += [port.parent / 'pc_port/src' / n for n in ('math_impl.c', 'psx_memory.c','pc_kanji.c','kanji_font.inc','lang_jpn_msgmap.inc')]
 paths += [port.parent / 'pc_port/build_gen/extracted_data/map0_s00_extracted_data.c',
           port / 'tools/extract_native_data.py', port / 'tools/extract_native_items.py',
           port / 'tools/build_identity.py',port/'native_map_data.ld',port/'native_map_data.json',port/'native_body_data.json']
 paths += [port.parent/'pc_port/src'/n for n in ('cheryl_anim_info.c','groaner_anim_infos.c')]
 paths += [port.parent / 'src/main' / n for n in ('fsqueue_1.c', 'fsqueue_2.c', 'fsqueue_3.c', 'fileinfo.c', 'fsmem.c')]
+paths += [port.parent / 'src/main' / ('filetable.c.' + n + '.inc') for n in ('USA', 'EUR', 'JAP1')]
 paths += [port/'tools/prepare_psycross.py',port/'tools/prepare_tmd_emit.py',port.parent/'pc_port/src/stubs/libgs_stub.c']
 paths += [port/'tools/native_overlay.py',port.parent/'configs/USA/maps/sym.map0_s01.txt',
           port.parent/'pc_port/build_gen/extracted_data/map0_s01_extracted_data.c']
@@ -70,12 +71,10 @@ paths += [port.parent/'pc_port/src'/n for n in ('monster_cybil_anim_infos.c','pa
 digest = hashlib.sha256()
 for path in sorted(set(paths)):
     digest.update(path.relative_to(port.parent).as_posix().encode()+b'\0'+path.read_bytes()+b'\0')
-identity = 'SH1-New3DS-v0.9.0-src-' + digest.hexdigest()[:11]
+identity = 'SH1-v0.9.5-src-' + digest.hexdigest()[:11]
 out = port / 'build/build_identity.h'
 text = '#ifndef SH_BUILD_IDENTITY_H\n#define SH_BUILD_IDENTITY_H\n#define SH_BUILD_ID "'+identity+'"\n#endif\n'
 out.parent.mkdir(exist_ok=True)
 if not out.exists() or out.read_text() != text:
     out.write_text(text)
 print(identity)
-
-

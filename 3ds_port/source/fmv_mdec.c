@@ -601,3 +601,7 @@ int mdec_decode_frame(mdec_ctx_t* ctx,
 
     return mb_done;
 }
+
+#if defined(__3DS__) || defined(FMV_OLD_TEST)
+#include "fmv_mdec_old.inc"
+#endif

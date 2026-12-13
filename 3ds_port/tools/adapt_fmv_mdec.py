@@ -67,6 +67,7 @@ s=s.replace('VLC lookup table — built lazily once, 16-bit window','VLC lookup 
 s=s.replace(' *  Index = next 16 bits of stream (MSB first). Result encodes either:', ' *  Index = next 9 bits of stream (MSB first). Result encodes either:')
 s=s.replace(' * incoming bytes to big-endian halfwords once, then read bits MSB-first.', ' * incoming bytes virtually (pair-index XOR 1), then read bits MSB-first.')
 s=s.replace(' * form, byte order is { byte1, byte0, byte3, byte2, ... }. We pre-swap\n *  the bytes once at frame open so we can read MSB-first sequentially.', ' * form, byte order is { byte1, byte0, byte3, byte2, ... }. Pair-index XOR\n *  reads this ordering directly without a temporary allocation.')
+s+='\n#if defined(__3DS__) || defined(FMV_OLD_TEST)\n#include "fmv_mdec_old.inc"\n#endif\n'
 (R/'3ds_port/source/fmv_mdec.c').write_text(s)
 (R/'3ds_port/include/fmv_mdec.h').write_text('''/* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef SH_FMV_MDEC_H
@@ -79,6 +80,10 @@ typedef struct {int width,height,output_signed;} mdec_ctx_t;
 void mdec_init(mdec_ctx_t *,int width,int height);
 /* Returns 260 macroblocks on success; negative on malformed/truncated VLC. */
 int mdec_decode_frame(mdec_ctx_t *,const uint8_t *,size_t,uint8_t *rgb);
+#if defined(__3DS__) || defined(FMV_OLD_TEST)
+/* Same input, fixed 320x208. BGR offset = 3*(x*208+207-y). */
+int mdec_decode_frame_old(mdec_ctx_t *,const uint8_t *,size_t,uint8_t *bgr);
+#endif
 #endif
 ''')
 print('Generated bounded decoder fork')

@@ -1,8 +1,17 @@
 #ifndef SH_GAME_FEEDBACK_H
 #define SH_GAME_FEEDBACK_H
 #include <stdint.h>
+#include <string.h>
 /* Internal draw identity: never a PSX texture page or a cache key. */
 #define GAME_FEEDBACK_PAGE 0x10000u
+#define GAME_FEEDBACK_TARGET 0x40000u
+// Only the same-frame blur layers can share one source. In particular,
+// keep the integer RGB5 truncation for recursive fades (127/128).
+static inline int game_feedback_layer(unsigned page,unsigned rgb)
+{
+    return (page&GAME_FEEDBACK_TARGET) &&
+           (rgb==0x808080 || rgb==0x404040 || rgb==0x202020);
+}
 #define GAME_STATUS_FONT_PAGE 0x20000u
 /* Real producer/capture evidence; bounded ring, no hot-path file I/O. */
 #define GAME_FEEDBACK_TRACE_WORDS 24
@@ -49,6 +58,40 @@ static inline uint32_t game_feedback_decode_pixel(const GameFeedbackDecode *d,ui
 {
     uint32_t rgb=d->red[word&31]|d->green[(word>>5)&31]|d->blue[(word>>10)&31];
     return rgb|((word&0x8000)?0x80000000u:rgb?0xff000000u:0);
+}
+// Read native RGB5+STP directly into 8x8 PICA tiles. For a neutral
+// multiplier only, the low ten bits determine R/G and the high six
+// determine B and STP. Word zero alone needs transparent alpha.
+static inline int game_feedback_tiles(uint32_t *dst,const uint16_t *src,unsigned width,unsigned height)
+{
+    if(!dst || !src || !width || width>400 || !height || height>240 || ((width|height)&7))return 0;
+    uint32_t rg[1024],ba[64];
+    for(unsigned i=0;i<1024;i++) {
+        unsigned r=i&31,g=i>>5;
+        rg[i]=(((r<<3)|(r>>2))<<24)|(((g<<3)|(g>>2))<<16);
+    }
+    for(unsigned i=0;i<64;i++) {
+        unsigned b=i&31;
+        ba[i]=(((b<<3)|(b>>2))<<8)|(i&32?128:255);
+    }
+    static const unsigned offset[]={0,1,4,5,16,17,20,21};
+    for(unsigned y=0;y<height;y+=8) {
+        uint32_t *band=dst+y*512;
+        for(unsigned x=0;x<width;x+=8) {
+            uint32_t *tile=band+x*8;
+            for(unsigned dy=0;dy<8;dy++) {
+                const uint16_t *in=src+(y+dy)*400+x;
+                uint32_t *row=tile+2*offset[dy];
+                for(unsigned dx=0;dx<8;dx++) {
+                    unsigned w=in[dx];
+                    row[offset[dx]]=w?rg[w&1023]|ba[w>>10]:0;
+                }
+            }
+        }
+        memset(band+width*8,0,(512-width)*8*sizeof(*dst));
+    }
+    memset(dst+height*512,0,(256-height)*512*sizeof(*dst));
+    return 1;
 }
 /* Feedback samples native pixels directly. The logical PSX framebuffer is
  * still stored in canonical VRAM for StoreImage/MoveImage and game consumers.

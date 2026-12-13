@@ -5,6 +5,12 @@
 #include "psx_memory.h"
 #include "stage4_fs.h"
 #include "sh_disc.h"
+#ifdef SH_3DS_GAME
+#include "regional_table.h"
+#include "game_disc_path.h"
+#include <dirent.h>
+#include <ctype.h>
+#endif
 #include "psx_tim.h"
 #include "tim_reference.h"
 #include <psyq/libcd.h>
@@ -15,9 +21,152 @@
 #include "game3ds.h"
 #include "game_profile.h"
 #include "game_io.h"
+#include <malloc.h>
+
+extern uint32_t __ctru_heap_size;
+#include "bg_dependencies.inc"
+#include "bodyprog/sound/sound_system.h"
+#define GAME_DIR "sdmc:/3ds/silenthill/"
+static char bin_path[320],cue_path[320];
+const char *game_disc_bin(void) {return bin_path;}
+const char *game_disc_cue(void) {return cue_path;}
+
+static int select_disc(const char *bin,const char *cue)
+{
+    FILE *f=fopen(bin,"rb");
+    if (f) {
+        fclose(f);
+        if (strlen(bin)>=sizeof(bin_path) || strlen(cue)>=sizeof(cue_path)) return PD_RANGE;
+        strcpy(bin_path,bin);
+        strcpy(cue_path,cue);
+        return PD_OK;
+    }
+    DIR *dir=opendir(GAME_DIR);
+    if (!dir) return PD_NOT_FOUND;
+    unsigned matches=0;
+    struct dirent *entry;
+    while ((entry=readdir(dir))) {
+        const char *name=entry->d_name;
+        size_t len=strlen(name);
+        if (len<=4 || len>255 || name[len-4]!='.' ||
+            tolower((unsigned char)name[len-3])!='b' ||
+            tolower((unsigned char)name[len-2])!='i' ||
+            tolower((unsigned char)name[len-1])!='n') continue;
+        char candidate[320];
+        snprintf(candidate,sizeof(candidate),GAME_DIR "%.*s.cue",(int)len-4,name);
+        f=fopen(candidate,"rb");
+        if (!f) {
+            strcpy(candidate+strlen(candidate)-3,"CUE");
+            f=fopen(candidate,"rb");
+        }
+        if (!f) continue;
+        fclose(f);
+        snprintf(bin_path,sizeof(bin_path),GAME_DIR "%.*s",(int)len,name);
+        strcpy(cue_path,candidate);
+        ++matches;
+    }
+    closedir(dir);
+    return matches==1?PD_OK:matches?PD_UNSUPPORTED:PD_NOT_FOUND;
+}
+
 static PsxDisc game_disc;
 static ShDisc game_sh;
 static int game_mounted;
+const ShDisc *stage4_fs_disc(void) { return &game_sh; }
+
+void Game3ds_BootOverlays(void *body,void *logo)
+{
+    unsigned bytes=Fs_GetFileSize(FILE_1ST_BODYPROG_BIN);
+    if (game_sh.region==SH_TABLE_USA && !game_sh.revision) {
+        /* Initial USA retail stores both modules in plaintext. */
+        memmove(body,FS_BUFFER_0,bytes);
+        memmove(logo,FS_BUFFER_1,Fs_GetFileSize(FILE_1ST_B_KONAMI_BIN));
+    } else {
+        Fs_DecryptOverlay(body,FS_BUFFER_0,bytes);
+        Fs_DecryptOverlay(logo,FS_BUFFER_1,Fs_GetFileSize(FILE_1ST_B_KONAMI_BIN));
+    }
+    if (game_sh.keyframe_offset+88*8>bytes) game3ds_halt(456,"BODYPROG keyframes",bytes);
+    memmove((uint8_t*)body+0x4994,(uint8_t*)body+game_sh.keyframe_offset,88*8);
+}
+
+static int absent_backup(unsigned id)
+{
+    if (game_sh.region==SH_TABLE_EUR) return id>=1964 && id<=1978;
+    return game_sh.region==SH_TABLE_USA && !game_sh.revision && (id==460 || id==1070);
+}
+
+/* Only rebind the localized files. Loaded maps keep their own text
+ * until the next overlay load, exactly like a disc reload. */
+#define PAL_SETTING "sdmc:/3ds/silenthill/pal_language.cfg"
+int Game3ds_IsPal(void) {return game_sh.region==SH_TABLE_EUR;}
+unsigned Game3ds_PalLanguage(void) {return game_sh.language;}
+int Game3ds_ChangePalLanguage(int delta)
+{
+    if (game_sh.region!=SH_TABLE_EUR || Fs_QueueGetLength()) return 0;
+    unsigned lang=(game_sh.language+5+delta)%5;
+    ShRegionalFile entries[58];
+    for (unsigned i=0;i<58;i++) {
+        unsigned id=i<15?FILE_TIM_TIPS_E01_TIM+i:FILE_VIN_MAP0_S00_BIN+i-15;
+        if (!sh_regional_table_resolve_language(SH_TABLE_EUR,id,lang,&entries[i]) ||
+            entries[i].lba+(entries[i].bytes+2047)/2048>game_disc.sectors) return 0;
+    }
+    FILE *f=fopen(PAL_SETTING,"wb");
+    if (!f) return 0;
+    int ok=fputc('0'+lang,f)!=EOF;
+    if (fclose(f) || !ok) return 0;
+    game_sh.language=lang;
+    for (unsigned i=0;i<58;i++) {
+        unsigned id=i<15?FILE_TIM_TIPS_E01_TIM+i:FILE_VIN_MAP0_S00_BIN+i-15;
+        g_FileTable[id].startSector=entries[i].lba;
+        g_FileTable[id].blockCount=entries[i].bytes/FS_BLOCK_SIZE;
+    }
+    return 1;
+}
+
+static void regional_install(void)
+{
+    if (game_sh.region==SH_TABLE_EUR) {
+        FILE *f=fopen(PAL_SETTING,"rb");
+        if (f) {
+            unsigned lang=fgetc(f)-'0';
+            if (lang<5) game_sh.language=lang;
+            fclose(f);
+        }
+    }
+    /* Upstream rebinds each VAB/KDT sector through its USA file ID before
+     * overwriting file metadata. An unmatched sector must not read the disc. */
+    for (unsigned audio = 0; audio < 127; ++audio) {
+        s32 sector = g_AudioData[audio].fileOffset_8;
+        if (!sector) continue;
+        g_AudioData[audio].fileOffset_8 = 0;
+        for (unsigned id = 0; id < FS_FILE_COUNT; ++id) {
+            if (g_FileTable[id].startSector != (uint32_t)sector) continue;
+            ShDiscFile file;
+            if (ShDisc_Resolve(&game_sh, id, &file) == PD_OK)
+                g_AudioData[audio].fileOffset_8 = file.lba;
+            break;
+        }
+    }
+
+    for (unsigned i = 1; i < 10; ++i) {
+        g_FileXaLoc[i] = 0;
+        ShDiscFile file;
+        if (ShDisc_Resolve(&game_sh, 2043 + i, &file) == PD_OK)
+            g_FileXaLoc[i] = file.lba;
+    }
+
+    for (unsigned id = 0; id < FS_FILE_COUNT; ++id) {
+        ShDiscFile file;
+        if (absent_backup(id)) file=(ShDiscFile){0,0};
+        else if (ShDisc_Resolve(&game_sh, id, &file) != PD_OK)
+            game3ds_halt(413, "Regional file table entry", id);
+        g_FileTable[id].startSector = file.lba;
+        g_FileTable[id].blockCount = file.bytes / FS_BLOCK_SIZE;
+    }
+    g_GameRegion = (e_GameRegion)game_sh.region;
+    extern void Game3ds_RegionalFont(void);
+    Game3ds_RegionalFont();
+}
 /* Read presentation assets without installing them in the gameplay VRAM.
  * Caller only uses this while the original queue is idle on the game thread. */
 int stage4_fs_presentation_read(uint32_t id, void **out, uint32_t *size)
@@ -37,12 +186,18 @@ static unsigned preload_files;
 void stage4_fs_game_cache_enable(int enabled) {cache_enabled=enabled!=0;}
 void stage4_fs_game_preload(const char *tag)
 {
-    if(!cache_enabled || !tag || strlen(tag)!=3 || !game_mounted)return;
+    unsigned len=tag?strlen(tag):0;
+    if(!cache_enabled || !game_mounted || (len!=3 && len!=2)) {
+        bg_dep_clear();
+        if(!cache_enabled)item_clear();
+        return;
+    }
     unsigned prefix=0,lo=UINT32_MAX,hi=0,count=0;
-    for(unsigned i=0;i<3;i++)prefix|=((tag[i]-32)&63)<<(6*i);
+    for(unsigned i=0;i<len;i++)prefix|=((tag[i]-32)&63)<<(6*i);
     /* Derive the map's complete background library from original metadata.
      * No measured-file whitelist or map-specific resource replacement. */
-    for(unsigned i=0;i<FS_FILE_COUNT;i++) {
+    if(len==2)count=bg_short_range(prefix,&lo,&hi);
+    else for(unsigned i=0;i<FS_FILE_COUNT;i++) {
         const s_FileInfo *f=&g_FileTable[i];
         if(f->pathIdx!=2 || (f->name0123&0x3ffff)!=prefix || !f->blockCount)continue;
         unsigned end=f->startSector+(f->blockCount*256+2047)/2048;
@@ -50,22 +205,47 @@ void stage4_fs_game_preload(const char *tag)
         if(end>hi)hi=end;
         count++;
     }
+    if(bg_dep.prefix!=prefix || !count)bg_dep_clear();
+    if(!count)return;
+    const s_FileInfo *common=&g_FileTable[FILE_VIN_STREAM_BIN];
+    unsigned common_n=(common->blockCount+7)/8;
+    unsigned required=(hi-lo+common_n)*PSX_RAW_BYTES;
+    if(required+item_pages.bytes>16u*1024*1024)item_clear();
+    if(len==2) {
+        unsigned used=mallinfo().uordblks;
+        unsigned reclaim=game_disc.cache_bytes+game_disc.extra_bytes;
+        if(used+required+3u*1024*1024>__ctru_heap_size+reclaim)return;
+    }
     preload_files=count;
-    if(count)preload_status=PsxDisc_CacheRange(&game_disc,lo,hi-lo);
+    preload_status=PsxDisc_CacheRange(&game_disc,lo,hi-lo);
     if(preload_status==PD_OK) {
         /* Original GameFs_StreamBinSeek/Load names this common native module.
          * Its first 77824-byte load was separately measured at ~59 ms. */
-        const s_FileInfo *common=&g_FileTable[FILE_VIN_STREAM_BIN];
-        common_status=PsxDisc_CacheExtraRange(&game_disc,common->startSector,(common->blockCount*256+2047)/2048);
-    }
+        common_status=PsxDisc_CacheExtraRange(&game_disc,common->startSector,common_n);
+        {
+            unsigned used=mallinfo().uordblks, reserve=3u*1024*1024;
+            unsigned budget=__ctru_heap_size>used+reserve?__ctru_heap_size-used-reserve:0;
+            unsigned peak=game_disc.cache_bytes+game_disc.extra_bytes+item_pages.bytes;
+            if(peak>game_disc.cache_peak_bytes)game_disc.cache_peak_bytes=peak;
+            bg_dep_load(&game_disc,prefix,budget);
+            used=mallinfo().uordblks;
+            item_preload(&game_disc,__ctru_heap_size>used+reserve?__ctru_heap_size-used-reserve:0);
+        }
+    } else bg_dep_clear();
 }
 void stage4_fs_game_report(FILE *out)
 {
+    fprintf(out,"item_pages_bytes=%u\nitem_pages_hits=%u\nitem_pages_ticks=%llu\n",
+            item_pages.bytes,item_pages.hits,(unsigned long long)item_pages.ticks);
+    fprintf(out,"bg_dep_files=%u\nbg_dep_bytes=%u\nbg_dep_hits=%u\nbg_dep_sectors=%u\nbg_dep_skipped=%u\nbg_dep_ticks=%llu\n",
+            bg_dep.count,bg_dep.bytes,bg_dep.hits,bg_dep.hit_sectors,bg_dep.skipped,(unsigned long long)bg_dep.ticks);
+    fprintf(out,"disc_language=%u\n",game_sh.language);
+    fprintf(out,"disc_version=%s\noverlay_base=%08lx\n",game_sh.detected,(unsigned long)game_sh.overlay_link_base);
     fprintf(out,"resource_cache_peak_bytes=%lu\n",(unsigned long)game_disc.cache_peak_bytes);
     fprintf(out,"resource_common_status=%d\nresource_common_file=%u\nresource_common_lba=%lu\nresource_common_sectors=%lu\nresource_common_bytes=%lu\n",
         common_status,(unsigned)FILE_VIN_STREAM_BIN,(unsigned long)game_disc.extra_lba,(unsigned long)game_disc.extra_sectors,(unsigned long)game_disc.extra_bytes);
     fprintf(out,"resource_cache_enabled=%d\nresource_cache_status=%d\nresource_cache_budget=16777216\nresource_cache_bytes=%lu\nresource_cache_files=%u\nresource_cache_lba=%lu\nresource_cache_sectors=%lu\nresource_cache_hits=%lu\nresource_cache_misses=%lu\nresource_preload_reads=%lu\nresource_preload_seeks=%lu\nresource_preload_ms=%.4f\n",
-        cache_enabled,preload_status,(unsigned long)(game_disc.cache_bytes+game_disc.extra_bytes),preload_files,(unsigned long)game_disc.cache_lba,
+        cache_enabled,preload_status,(unsigned long)(game_disc.cache_bytes+game_disc.extra_bytes+bg_dep.bytes+item_pages.bytes),preload_files,(unsigned long)game_disc.cache_lba,
         (unsigned long)game_disc.cache_sectors,(unsigned long)game_disc.cache_hits,(unsigned long)game_disc.cache_misses,
         (unsigned long)game_disc.preload_reads,(unsigned long)game_disc.preload_seeks,game_disc.preload_ticks/268123.480);
 }
@@ -176,7 +356,16 @@ int CdRead(int sectors, u_long *buffer, int mode)
     uint64_t profile=game_prof_begin();
     game_io_begin(active->file_id,cd_lba,bytes);
 #endif
-    int status = ShDisc_ReadBytes(mounted->disc, cd_lba, 0, buffer, bytes);
+    int status;
+#ifdef SH_3DS_GAME
+    if(mounted->disc==&game_disc && (item_read(active->file_id,cd_lba,sectors,buffer) ||
+       bg_dep_read(active->file_id,cd_lba,sectors,buffer))) {
+        game_disc.cache_hits+=sectors;
+        game_io_data(bytes);
+        status=PD_OK;
+    } else
+#endif
+    status=ShDisc_ReadBytes(mounted->disc, cd_lba, 0, buffer, bytes);
 #ifdef SH_3DS_GAME
     game_io_end(status);
     game_prof_end(GP_RESOURCE,profile);game_prof_count(GC_READS,1);game_prof_count(GC_READ_BYTES,bytes);
@@ -339,17 +528,23 @@ void stage4_fs_game_allow_span(uint32_t file, void *data, uint32_t capacity)
 int stage4_fs_game_open(Stage4FsResult *r, PsxVram *v, const char *bin, const char *cue)
 {
     memset(r, 0, sizeof(*r)); active = r; canonical = v; cd_lba = 0; tim_base = NULL;
-    int status = PsxDisc_Open(&game_disc, bin, cue);
-    if (status) { stage4_fs_fail(411, "PsxDisc_Open", (uint32_t)status); return 0; }
+    int status=select_disc(bin,cue);
+    if (status) {
+        stage4_fs_fail(411,status==PD_UNSUPPORTED?"Multiple discs: name one sh1.bin":"Missing game BIN/CUE pair",status);
+        return 0;
+    }
+    status=PsxDisc_Open(&game_disc,bin_path,cue_path);
+    if (status) { stage4_fs_fail(411, "Check BIN/CUE (MODE2/2352)", (uint32_t)status); return 0; }
     game_mounted = 1;
     status = ShDisc_Init(&game_sh, &game_disc);
-    if (status) { stage4_fs_fail(412, "ShDisc_Init", (uint32_t)status); return 0; }
+    if (status) { stage4_fs_fail(412, game_sh.detected, (uint32_t)status); return 0; }
     mounted = &game_sh;
-    for (uint32_t id = 0; id < FS_FILE_COUNT; ++id) {
+    if (game_sh.region!=SH_TABLE_USA || !game_sh.revision) regional_install();
+    else for (uint32_t id=0;id<FS_FILE_COUNT;++id) {
         ShDiscFile file;
-        if (ShDisc_Resolve(mounted, id, &file) || file.lba != g_FileTable[id].startSector ||
-            file.bytes != (uint32_t)g_FileTable[id].blockCount * FS_BLOCK_SIZE) {
-            r->file_id = id; stage4_fs_fail(413, "original file table mismatch", id); return 0;
+        if (ShDisc_Resolve(mounted,id,&file) || file.lba!=g_FileTable[id].startSector ||
+            file.bytes!=(uint32_t)g_FileTable[id].blockCount*FS_BLOCK_SIZE) {
+            r->file_id=id; stage4_fs_fail(413,"USA file table mismatch",id); return 0;
         }
     }
     Fs_QueueInitialize(); psx_vram_init(v); r->checkpoint = S4_FS_INIT;
@@ -357,6 +552,8 @@ int stage4_fs_game_open(Stage4FsResult *r, PsxVram *v, const char *bin, const ch
 }
 void stage4_fs_game_close(void)
 {
+    bg_dep_clear();
+    item_clear();
     if (game_mounted) PsxDisc_Close(&game_disc);
     game_mounted = 0; game_span_count = 0; mounted = NULL; canonical = NULL; active = NULL; tim_base = NULL;
 }

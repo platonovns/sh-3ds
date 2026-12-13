@@ -3,6 +3,7 @@
 #include "game_card.h"
 #include "game_card_image.h"
 #include "game3ds.h"
+#include "main/fileinfo.h"
 #include <psyq/libapi.h>
 #include <string.h>
 #include <stdio.h>
@@ -14,9 +15,14 @@ static int select_error;
 int game_card_select_error(void) {return select_error;}
 static void card_path(unsigned card,char path[64])
 {
+    if (g_GameRegion != Region_USA) {
+        snprintf(path,64,"sdmc:/3ds/silenthill/memcard-%s-%u.mcr",g_GameRegion==Region_JPN?"jpn":"pal",card);
+        return;
+    }
     if(card==1)strcpy(path,"sdmc:/3ds/silenthill/memcard.mcr");
     else snprintf(path,64,"sdmc:/3ds/silenthill/memcard%u.mcr",card);
 }
+void game_card_path(char path[64]) {card_path(selected_card,path);}
 void game_card_set_initial(unsigned card) {if(card>=1 && card<=8)selected_card=card;}
 int game_card_select(unsigned card)
 {

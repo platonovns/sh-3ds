@@ -6,6 +6,8 @@
 #include "game_cpu_audit.h"
 static LightLock xa_lock;
 static Thread xa_worker;
+static int xa_core=-2;
+int game_xa_affinity(void){return xa_worker?xa_core:-1;}
 static uint32_t xa_running;
 static uint32_t xa_created,xa_wakes;
 static uint32_t xa_max_step_us,xa_max_active_gap_us;
@@ -43,7 +45,13 @@ int32_t game_xa_thread_init(void)
 {
     LightLock_Init(&xa_lock);
     xa_running=1;
-    xa_worker=threadCreate(worker,NULL,24*1024,0x2f,-2,false);
+    extern bool game3ds_is_new;
+    xa_core=game3ds_is_new?3:-2;
+    xa_worker=threadCreate(worker,NULL,24*1024,0x2f,xa_core,false);
+    if(!xa_worker && xa_core!=-2) {
+        xa_core=-2;
+        xa_worker=threadCreate(worker,NULL,24*1024,0x2f,xa_core,false);
+    }
     if(!xa_worker){xa_running=0;return -1;}
     xa_created=1;
     return 0;

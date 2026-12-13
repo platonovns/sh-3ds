@@ -1,21 +1,170 @@
-; Screen-space vertices with UV and color for the future primitive adapter.
+; One layout for ordinary screen-space vertices and resident IPD corners.
+; A negative alpha is reserved for the room VBO. Both feed the PSX TEV.
 .fvec projection[4]
-.constf constants(0.0, 1.0, 0.0, 0.0)
+.fvec room[9]
+; ;@ is assembled only in stereo.shbin. eye = (focal * half baseline,
+; convergence offset, max shift, signed slider). SZ is independent of rank.
+;@.fvec eye
+;@.fvec caption
+.constf constants(0.0, 1.0, 2.0, 0.5)
+.constf limits(65536.0, 0.03125, 16.0, 48.0)
+.constf factor(0.0625, 0.25, 0.0078125, 4096.0)
+.constf directional_max(255.0, 128.0, 0.0, 0.0)
+.constf quant(0.000244140625, 8.0, 0.0, 0.0)
 .out outpos position
 .out outuv texcoord0
 .out outcolor color
 .alias inpos v0
 .alias inuv v1
 .alias incolor v2
-
 .proc main
     mov r0.xyz, inpos
     mov r0.w, constants.y
+    mov outuv, inuv
+    cmp constants.xx, gt, gt, incolor.ww
+    jmpc cmp.x, native
+;@    mov r10.x, constants.x
+;@    cmp constants.yy, ge, ge, incolor.ww
+;@    jmpc cmp.x, flat
+;@    flr r10.x, incolor.w
+;@    add r10.y, -r10.x, incolor.w
+;@    mov outcolor.xyz, incolor
+;@    mul outcolor.w, constants.z, r10.y
+;@    cmp constants.yy, eq, eq, r10.xx
+;@    jmpc !cmp.x, ranked
+; Whole-pixel shift shared with the Options preview. Never move glyph UVs.
+;@    mov r10.x, constants.x
+;@    mov r10.y, caption.x
+;@    add r0.x, r0.x, r10.y
+;@    jmpc cmp.x, ranked
+;@flat:
+    mov outcolor, incolor
+;@ranked:
+    cmp constants.xx, gt, gt, inpos.zz
+    mov r9.x, inpos.z
+    jmpc cmp.x, shade_end
+    dp4 r9.x, projection[2], r0
+    jmpc !cmp.x, shade_end
+native:
+    dp4 r1.x, room[0], r0
+    dp4 r1.y, room[1], r0
+    dp4 r1.z, room[2], r0
+;@    max r10.x, constants.y, r1.z
+    max r2.x, constants.y, r1.z
+    rcp r2.x, r2.x
+    mul r2.x, room[3].z, r2.x
+    min r2.x, constants.z, r2.x
+    mul r2.xy, r1.xy, r2.xx
+    flr r2.xy, r2.xy
+    add r0.xy, room[3].xy, r2.xy
+    mov r0.z, constants.x
+    ; A strictly increasing OT ordinal, constant across all four corners.
+    mul r9.xy, quant.xx, v3.xy
+    mov r9.x, -r9.x
+    mov r8.x, room[8].w
+    cmp constants.xx, gt, gt, r8.xx
+    jmpc cmp.x, directional
+    cmp constants.xx, ge, ge, r8.xx
+    jmpc cmp.x, lamp
+    cmp constants.yy, lt, lt, r8.xx
+    jmpc cmp.x, underlay
+    add r8.x, constants.y, -r9.y
+    mul outcolor.xyz, room[6].xyz, r8.xxx
+    mov outcolor.w, constants.y
+    jmpc !cmp.x, shade_end
+underlay:
+    add r8.x, room[6].w, r9.y
+    max r8.x, constants.x, r8.x
+    min r8.x, constants.y, r8.x
+    mul outcolor.xyz, room[8].xyz, r8.xxx
+    mov outcolor.w, constants.y
+    jmpc cmp.x, shade_end
+directional:
+    ; Saturated LL lighting in Q12, then 8-bit intensity and DPCL fog.
+    dp3 r6.x, room[5], incolor
+    max r6.x, constants.x, r6.x
+    mul r6.x, directional_max.y, r6.x
+    add r6.x, room[4].w, r6.x
+    flr r6.x, r6.x
+    min r6.x, directional_max.x, r6.x
+    mul r6.x, factor.z, r6.x
+    add r8.x, constants.y, -r9.y
+    mul r6.x, r8.x, r6.x
+    mul outcolor.xyz, room[6].xyz, r6.xxx
+    mov outcolor.w, constants.y
+    jmpc cmp.x, shade_end
+lamp:
+    ; World-space lamp in Q8. Reconstruct the two directional channels
+    ; of the GTE flashlight using dot products and inverse squared range.
+    add r3.xyz, -room[4].xyz, inpos.xyz
+    dp3 r4.x, r3, r3
+    mul r4.x, quant.x, r4.x
+    flr r4.x, r4.x
+    max r4.x, constants.y, r4.x
+    rcp r4.x, r4.x
+    mul r4.x, limits.z, r4.x
+    min r4.x, constants.z, r4.x
+    dp3 r5.x, room[5], r3
+    dp3 r5.y, incolor, r3
+    flr r5.xy, r5.xy
+    mul r5.xy, r5.xy, r4.xx
+    flr r5.xy, r5.xy
+    max r5.xy, constants.xx, r5.xy
+    mul r5.z, room[5].w, r4.x
+    min r5.z, factor.w, r5.z
+    mul r6.x, factor.x, r5.z
+    add r6.x, r6.x, r5.x
+    mul r6.x, r6.x, r5.y
+    mul r6.x, limits.y, r6.x
+    add r6.x, -limits.z, r6.x
+    max r6.x, constants.x, r6.x
+    mul r6.y, constants.w, r5.x
+    mul r6.z, factor.y, r5.z
+    add r6.y, r6.y, r6.z
+    min r6.y, limits.w, r6.y
+    add r6.x, r6.x, r6.y
+    add r6.x, room[4].w, r6.x
+    min r6.x, room[3].w, r6.x
+    sge r6.y, r6.x, quant.yyyy
+    mul r6.x, r6.x, r6.y
+    mul r6.x, factor.z, r6.x
+    mul r7.xyz, room[6].xyz, r6.xxx
+    ; Piecewise linear black fog, from the live distance ramp.
+    add r8.x, -room[7].x, r1.z
+    mul r8.x, room[7].y, r8.x
+    max r8.x, constants.x, r8.x
+    min r8.x, constants.y, r8.x
+    add r8.x, constants.y, -r8.x
+    mul outcolor.xyz, r7.xyz, r8.xxx
+    mov outcolor.w, constants.y
+shade_end:
+;@    cmp constants.xx, ge, ge, r10.xx
+;@    jmpc cmp.x, project
+;@    rcp r10.x, r10.x
+;@    mul r10.x, eye.x, r10.x
+;@    add r10.x, -eye.y, r10.x
+;@    min r10.x, eye.z, r10.x
+;@    mul r10.x, eye.w, r10.x
+;@    add r0.x, r0.x, r10.x
+;@project:
+    ; First-person IPD only. Scale every clip component by the same
+    ; effective projection depth. Perspective interpolation then follows
+    ; the wall while screen coordinates and the OT rank stay unchanged.
+    cmp constants.xx, gt, gt, incolor.ww
+    jmpc !cmp.x, affine
+    mov r11.x, room[7].w
+    cmp constants.xx, ge, ge, r11.xx
+    jmpc cmp.x, affine
+    mov r11.x, room[3].z
+    mul r11.x, constants.w, r11.x
+    max r11.x, r11.x, r1.z
+    mul r11.x, factor.z, r11.x
+    mul r0, r0, r11.xxxx
+    mul r9.x, r9.x, r11.x
+affine:
     dp4 outpos.x, projection[0], r0
     dp4 outpos.y, projection[1], r0
-    dp4 outpos.z, projection[2], r0
+    mov outpos.z, r9.x
     dp4 outpos.w, projection[3], r0
-    mov outuv, inuv
-    mov outcolor, incolor
     end
 .end

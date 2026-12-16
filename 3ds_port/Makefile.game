@@ -112,7 +112,7 @@ LIBPATHS := -L$(CTRULIB)/lib
 LIBS := -lcitro3d -lctru -lm
 LD := $(CXX)
 APP_TITLE := SH-3DS
-APP_DESCRIPTION := SH-3DS v0.9.5
+APP_DESCRIPTION := SH-3DS v0.9.5.1
 APP_AUTHOR := SH-3DS contributors
 _3DSXFLAGS := --smdh=$(OUTPUT).smdh
 .DEFAULT_GOAL := all

@@ -71,7 +71,7 @@ paths += [port.parent/'pc_port/src'/n for n in ('monster_cybil_anim_infos.c','pa
 digest = hashlib.sha256()
 for path in sorted(set(paths)):
     digest.update(path.relative_to(port.parent).as_posix().encode()+b'\0'+path.read_bytes()+b'\0')
-identity = 'SH1-v0.9.5-src-' + digest.hexdigest()[:11]
+identity = 'SH1-v0.9.5.1-src-' + digest.hexdigest()[:11]
 out = port / 'build/build_identity.h'
 text = '#ifndef SH_BUILD_IDENTITY_H\n#define SH_BUILD_IDENTITY_H\n#define SH_BUILD_ID "'+identity+'"\n#endif\n'
 out.parent.mkdir(exist_ok=True)

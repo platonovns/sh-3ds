@@ -108,6 +108,7 @@ AccessControlInfo:
   ServiceAccessControl:
    - APT:U
    - am:net
+   - cfg:u
    - dsp::DSP
    - mcu::HWC
    - fs:USER
@@ -124,6 +125,7 @@ SystemControlInfo:
   Dependency:
     dsp: 0x0004013000001a02
     am: 0x0004013000001502
+    cfg: 0x0004013000001702
     gpio: 0x0004013000001b02
     gsp: 0x0004013000001c02
     hid: 0x0004013000001d02

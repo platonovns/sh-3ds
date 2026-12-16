@@ -18,12 +18,13 @@ ncchpos = align(tmdpos+tmdlen)
 ncch = cia[ncchpos:ncchpos+contentsize]
 assert ncch[0x100:0x104] == b'NCCH'
 assert tmd[0x140+0x9c4+16:0x140+0x9c4+48] == hashlib.sha256(ncch).digest()
-assert int.from_bytes(tmd[0x140+0x9c:0x140+0x9e], 'big') == 149
+assert int.from_bytes(tmd[0x140+0x9c:0x140+0x9e], 'big') == 150
 assert ncch[0x1b0:0x1b8] == bytes(8), 'Unexpected RomFS'
 exheader = ncch[0x200:0x600]
 assert ncch[0x160:0x180] == hashlib.sha256(exheader).digest()
 assert b'ir:rst' in exheader and b'soc:U' not in exheader
 assert b'dsp::DSP' in exheader and b'mcu::HWC' in exheader
+assert b'cfg:u\0' in exheader and b'gsp::Lcd' in exheader
 caps = struct.unpack_from('<28I', ncch, 0x570)
 assert 0xff81ff00 in caps and 0xff81ff80 in caps, 'Missing DSP static mapping'
 base = le32(ncch, 0x1a0) * 512
@@ -43,7 +44,7 @@ assert icon[:4] == b'SMDH'
 for locale in range(16):
     title = 8 + locale * 0x200
     assert icon[title:title+0x80].decode('utf-16le').split('\0')[0] == 'SH-3DS'
-    assert icon[title+0x80:title+0x180].decode('utf-16le').split('\0')[0] == 'SH-3DS v0.9.5'
+    assert icon[title+0x80:title+0x180].decode('utf-16le').split('\0')[0] == 'SH-3DS v0.9.5.1'
 # Nintendo BLZ is decoded from the end of the compressed .code segment.
 data = files['.code']; footer, extra = struct.unpack_from('<II', data, len(data)-8)
 start = len(data)-(footer&0xffffff); cur = len(data)-(footer>>24)

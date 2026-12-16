@@ -6,18 +6,20 @@ https://www.youtube.com/watch?v=DMqVBZ0_AkQ
 
 SH-3DS is a native port of the original **Silent Hill** for the Old and New Nintendo 3DS families. You need a compatible disc image from your own copy of the game.
 
-**[Download v0.9.5](https://github.com/platonovns/sh-3ds/releases/tag/sh-3ds-v0.9.5)** · [What's changed](3ds_port/releases/SH-3DS-v0.9.5.md)
+**[Download v0.9.5.1](https://github.com/platonovns/sh-3ds/releases/tag/sh-3ds-v0.9.5.1)** · [What's changed](3ds_port/releases/SH-3DS-v0.9.5.1.md)
 
 ## Choose a build
 
 Both downloads detect the console automatically. Pick one installation method.
 
+**Original Nintendo 2DS** users can update to v0.9.5.1 to fix the black screen at startup. Both screens share one backlight, so the game leaves it on and hides **Lower auto**. New Nintendo 2DS XL keeps separate backlight controls.
+
 | File | Installation |
 | --- | --- |
-| [SH-3DS-v0.9.5.3dsx](https://github.com/platonovns/sh-3ds/releases/download/sh-3ds-v0.9.5/SH-3DS-v0.9.5.3dsx) | Copy to the SD card's `3ds` folder and launch with the Homebrew Launcher. |
-| [SH-3DS-v0.9.5.cia](https://github.com/platonovns/sh-3ds/releases/download/sh-3ds-v0.9.5/SH-3DS-v0.9.5.cia) | Install on a system with custom firmware for a HOME Menu icon. This version keeps the previous Title ID. |
+| [SH-3DS-v0.9.5.1.3dsx](https://github.com/platonovns/sh-3ds/releases/download/sh-3ds-v0.9.5.1/SH-3DS-v0.9.5.1.3dsx) | Copy to the SD card's `3ds` folder and launch with the Homebrew Launcher. |
+| [SH-3DS-v0.9.5.1.cia](https://github.com/platonovns/sh-3ds/releases/download/sh-3ds-v0.9.5.1/SH-3DS-v0.9.5.1.cia) | Install on a system with custom firmware for a HOME Menu icon. This version keeps the previous Title ID. |
 
-**Updating from v0.9.1.1?** Back up `sdmc:/3ds/silenthill/` first. Replace your old 3DSX or install the new CIA. Keep your disc files, settings and virtual memory cards in place. If you have used a test build, remove any diagnostic input or benchmark markers you created.
+**Updating from an earlier release?** Back up `sdmc:/3ds/silenthill/` first. Replace your old 3DSX or install the new CIA. Keep your disc files, settings and virtual memory cards in place. If you have used a test build, remove any diagnostic input or benchmark markers you created.
 
 ## Prepare the game files
 
@@ -45,7 +47,7 @@ Each region has eight virtual cards. Revisions within a region share the same ba
 | Map shortcuts | START + D-pad | SELECT + D-pad |
 | Gameplay frame limit | 30 or 60 FPS | 30, 60 or Unlocked |
 
-Start with **30 FPS** on Old 3DS. Performance varies by scene and model. The frame limit does not guarantee a sustained frame rate. A previous version was completed on real New 3DS hardware with the Good+ ending. Testing of v0.9.5 covers selected scenes and routes in Azahar. Full playthroughs of this release on both hardware families remain unconfirmed.
+Start with **30 FPS** on Old 3DS. Performance varies by scene and model. The frame limit does not guarantee a sustained frame rate. A previous version was completed on real New 3DS hardware with the Good+ ending. Testing of v0.9.5 covered selected scenes and routes in Azahar. Full playthroughs of this release on both hardware families remain unconfirmed.
 
 - **START** opens the pause menu. Use the D-pad to select and change items, **B** to confirm and **A** or **START** to resume. **SELECT** opens the original map.
 - Hold the map shortcut modifier and use **Up/Down** for brightness, **Left** for map visibility or **Right** for inversion.
@@ -100,7 +102,7 @@ python3 cia/package.py \
   --output build/cia
 ```
 
-The script writes `SH-3DS-v0.9.5.cia`, `SH-3DS.smdh` and `SH-3DS.bnr` under
+The script writes `SH-3DS-v0.9.5.1.cia`, `SH-3DS.smdh` and `SH-3DS.bnr` under
 the output directory. No separate image or audio conversion tool is needed for
 the supplied inputs: bannertool converts the PNG and WAV while packaging. The
 pre-converted CGFX is retained as the known-working input; an editable source

@@ -489,10 +489,27 @@ static uint64_t lower_lcd_tick,lower_lcd_on_since;
 static int lower_lcd_pending;
 static aptHookCookie lower_apt_cookie;
 static int lower_apt_hooked;
+/* The original 2DS uses the bottom backlight for both screens. Leave
+ * brightness and power to the system unless separate backlights are known. */
+static int lower_lcd_independent(void)
+{
+    u8 model=0xff;
+    if(R_FAILED(cfguInit()))return 0;
+    Result rc=CFGU_GetSystemModel(&model);
+    cfguExit();
+    if(R_FAILED(rc))return 0;
+    switch(model) {
+    case CFG_MODEL_3DS: case CFG_MODEL_3DSXL:
+    case CFG_MODEL_N3DS: case CFG_MODEL_N3DSXL: case CFG_MODEL_N2DSXL:
+        return 1;
+    case CFG_MODEL_2DS: default:
+        return 0;
+    }
+}
 /* Do not hold gsp::Lcd across an APT handoff: HOME needs its session. */
 static Result lower_lcd_call(unsigned op,u32 *value)
 {
-    if(!hardware_foreground())return -1;
+    if(!lower_lcd_ready || !hardware_foreground())return -1;
     Result rc=gspLcdInit();
     if(R_FAILED(rc))return rc;
     if(op==0)rc=GSPLCD_GetBrightness(GSPLCD_SCREEN_BOTTOM,value);
@@ -776,7 +793,10 @@ extern int Game3ds_IsPal(void);
 unsigned game3ds_option_list(unsigned items[19])
 {
     unsigned n=0;
-    for(unsigned i=0;i<=10;i++)items[n++]=i;
+    for(unsigned i=0;i<=10;i++) {
+        if(i==9 && !lower_lcd_ready)continue;
+        items[n++]=i;
+    }
     if(game3ds_is_new) {
         items[n++]=18;
         items[n++]=11;
@@ -2163,8 +2183,8 @@ int main(void)
         settings_load();
         camera_settings_load();
         if(!game3ds_is_new)camera_mode=0;
-        lower_lcd_ready=1;
-        if(R_SUCCEEDED(lower_lcd_get(&lower_lcd_normal)) && lower_lcd_normal>=16 && lower_lcd_normal<=172)
+        lower_lcd_ready=lower_lcd_independent();
+        if(lower_lcd_ready && R_SUCCEEDED(lower_lcd_get(&lower_lcd_normal)) && lower_lcd_normal>=16 && lower_lcd_normal<=172)
             lower_lcd_level=lower_lcd_normal;
         else lower_lcd_normal=0;
         aptHook(&lower_apt_cookie,lower_apt_hook,NULL);

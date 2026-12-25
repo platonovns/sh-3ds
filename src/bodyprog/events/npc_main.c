@@ -170,7 +170,15 @@ void Game_NpcRoomInitSpawn(bool cond) // 0x80037F24
     }
 #endif
 
+#ifdef SH_3DS_GAME
+    // A slow SD load can consume four or more VBlanks. The entry pass
+    // includes nearby enemies (Split Head is only 10 units away), while
+    // later passes only check the 20-22 unit ring. Never skip either
+    // pass based on frame time or a spawn may be missed permanently.
+    for (i = 0; i < 32; i++, curCharaSpawn++)
+#else
     for (i = 0; i < 32 && g_VBlanks < 4; i++, curCharaSpawn++)
+#endif
     {
 #if defined(SH_PC_PORT) && !defined(SH_3DS_PORT)
         /* npcFlagsId can now reach 32 (NPC_COUNT_MAX); (1 << 32) is UB, so

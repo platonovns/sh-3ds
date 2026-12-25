@@ -6,18 +6,18 @@ https://www.youtube.com/watch?v=DMqVBZ0_AkQ
 
 SH-3DS is a native port of the original **Silent Hill** for the Old and New Nintendo 3DS families. You need a compatible disc image from your own copy of the game.
 
-**[Download v0.9.5.1](https://github.com/platonovns/sh-3ds/releases/tag/sh-3ds-v0.9.5.1)** · [What's changed](3ds_port/releases/SH-3DS-v0.9.5.1.md)
+**[Download v0.9.5.2](https://github.com/platonovns/sh-3ds/releases/tag/sh-3ds-v0.9.5.2)** · [What's changed](3ds_port/releases/SH-3DS-v0.9.5.2.md)
 
 ## Choose a build
 
 Both downloads detect the console automatically. Pick one installation method.
 
-**Original Nintendo 2DS** users can update to v0.9.5.1 to fix the black screen at startup. Both screens share one backlight, so the game leaves it on and hides **Lower auto**. New Nintendo 2DS XL keeps separate backlight controls.
+**Original Nintendo 2DS** users can update to v0.9.5.2 to fix the black screen at startup. Both screens share one backlight, so the game leaves it on and hides **Lower auto**. New Nintendo 2DS XL keeps separate backlight controls.
 
 | File | Installation |
 | --- | --- |
-| [SH-3DS-v0.9.5.1.3dsx](https://github.com/platonovns/sh-3ds/releases/download/sh-3ds-v0.9.5.1/SH-3DS-v0.9.5.1.3dsx) | Copy to the SD card's `3ds` folder and launch with the Homebrew Launcher. |
-| [SH-3DS-v0.9.5.1.cia](https://github.com/platonovns/sh-3ds/releases/download/sh-3ds-v0.9.5.1/SH-3DS-v0.9.5.1.cia) | Install on a system with custom firmware for a HOME Menu icon. This version keeps the previous Title ID. |
+| [SH-3DS-v0.9.5.2.3dsx](https://github.com/platonovns/sh-3ds/releases/download/sh-3ds-v0.9.5.2/SH-3DS-v0.9.5.2.3dsx) | Copy to the SD card's `3ds` folder and launch with the Homebrew Launcher. |
+| [SH-3DS-v0.9.5.2.cia](https://github.com/platonovns/sh-3ds/releases/download/sh-3ds-v0.9.5.2/SH-3DS-v0.9.5.2.cia) | Install on a system with custom firmware for a HOME Menu icon. This version keeps the previous Title ID. |
 
 **Updating from an earlier release?** Back up `sdmc:/3ds/silenthill/` first. Replace your old 3DSX or install the new CIA. Keep your disc files, settings and virtual memory cards in place. If you have used a test build, remove any diagnostic input or benchmark markers you created.
 
@@ -102,7 +102,7 @@ python3 cia/package.py \
   --output build/cia
 ```
 
-The script writes `SH-3DS-v0.9.5.1.cia`, `SH-3DS.smdh` and `SH-3DS.bnr` under
+The script writes `SH-3DS-v0.9.5.2.cia`, `SH-3DS.smdh` and `SH-3DS.bnr` under
 the output directory. No separate image or audio conversion tool is needed for
 the supplied inputs: bannertool converts the PNG and WAV while packaging. The
 pre-converted CGFX is retained as the known-working input; an editable source

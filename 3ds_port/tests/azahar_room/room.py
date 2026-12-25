@@ -8,6 +8,8 @@ from operator import xor
 
 # Coordinates are Q19.12 positions and a rotation of 4096 units per turn.
 POSES = {
+    # MAP1_S02 point 41. Enter the lift through the original touch event.
+    "midwich": (5, 2, 222003, -245760, 0),
     # MAP7_S00, point 5. Start inside the automatic elevator trigger.
     "nowhere": (39, 0, 234291, -569344, 3072),
     # map4_s01_MAP_POINTS[14] and old hardware session 000002456B70190E frame 495.
@@ -105,6 +107,9 @@ def card(source, block, slot, scenario):
     if scenario in ("1-36", "cafe-talk", "cafe-door"):
         if source_room != (1, 36):
             raise ValueError("Use a save in the cafe (map 1, room 36)")
+    elif scenario == "midwich":
+        if source_room != (5, 9) or rec[0x177] & 1 or rec[0x178] & 0x1e:
+            raise ValueError("Use a pre-lift Otherworld school save at 5/9")
     elif scenario == "10-2":
         if source_room != (10, 37):
             raise ValueError("Use the earlier save at 10/37 for the fog route")

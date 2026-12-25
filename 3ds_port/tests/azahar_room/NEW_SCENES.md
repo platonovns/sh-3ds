@@ -80,3 +80,13 @@ python -B run.py @base --block 3 --slot 4 --scenario 33-18 --mode 10 --fps 60 --
 python -B run.py @base --block 3 --slot 4 --scenario 33-18turn --mode 10 --fps 60 --label turn60
 python -B run.py @base --block 3 --slot 4 --scenario 33-19 --mode 10 --fps 30 --label approach30
 ~~~
+
+## Лифт в школе Мидвич
+
+Для сценария `midwich` нужен слот до лифта в альтернативной школе, карта 5, комната 9. Стенд помещает Гарри в зону срабатывания лифта на копии сохранения. Флаги прохождения и состояние врагов сохраняются.
+
+```powershell
+python -B run.py @base --block 1 --slot 9 --scenario midwich --mode 10 --fps 30 --label midwich
+```
+
+В `results.json` проверьте `intro` и `fight`. Стенд ищет включение эффекта огня до завершения сцены и Split Head в первом слоте после возврата управления. Видимость пламени проверьте по кадрам. Отдельно запустите `python3 tests/spawn_arm.py silenthill_game.elf` из каталога порта с установленным Unicorn 2. Этот тест задаёт задержку в 1, 3 и 4 VBlank и проверяет каждую точку отдельно при доступной поверхности. Скриптовые персонажи и полное прохождение в эту проверку не входят.

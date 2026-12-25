@@ -307,6 +307,10 @@ def run_profile(a, APP, SD, out, sy):
         if 0x100000 <= ptr < 0x08000000:
             data = c.read_memory(ptr + 164, 12)
             r.update(map=data[0], room=data[1], toggle=data[8])
+            if a.scenario == "midwich" and data[0] == 8:
+                r["npc0"] = raw("g_SysWork", 1, 0x1a0)[0]
+                r["fire"] = word("D_800C4414") & 1
+                r["intro_done"] = bool(c.read_memory(ptr + 0x178, 1)[0] & 4)
         return r
 
     def shot(name):
@@ -786,6 +790,12 @@ def run_profile(a, APP, SD, out, sy):
                 ok=ok and {(0,0),(1,0),(2,0),(2,1),(2,2)} <= modes and final.get("start_resumes")==5
             if a.cycle_fps:
                 ok=ok and "fps=0" in (out/"native_settings.cfg").read_text().splitlines()
+        if a.scenario == "midwich":
+            arena = [r for r in rows if r.get("map") == 8 and r["game_state"] == 11]
+            meta["intro"] = any(r.get("fire") and not r["intro_done"] for r in arena)
+            meta["fight"] = any(r.get("npc0") == 14 and r["intro_done"]
+                                and r["player_state"] == 0 for r in arena)
+            ok = ok and meta["intro"] and meta["fight"]
         meta["completed"] = bool(ok)
         (out / "results.json").write_text(json.dumps(meta, indent=2))
         (out / "telemetry.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))

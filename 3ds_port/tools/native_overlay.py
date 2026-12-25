@@ -49,6 +49,9 @@ if a.map in ('map7_s00', 'map7_s01', 'map7_s02', 'map7_s03'):
                                        'KAUFMANN_ANIM_INFOS', 'BLOODSUCKER_ANIM_INFOS'})
 if a.map == 'map7_s03':
     external_native.difference_update({'CYBIL_ANIM_INFOS', 'ALESSA_ANIM_INFOS'})
+# Particle mode is owned by bodyprog (func_8005E89C). Map initializers
+# must set the very same byte that the resident effect dispatcher reads.
+external_native.add('D_800C4414')
 aliases = {}
 for name in sorted(undefined - external_native):
     if name in entries:
